@@ -1,0 +1,23 @@
+{
+  "threshold": 5,
+  "minLines": 10,
+  "minTokens": 70,
+  "path": [
+    "crates/"
+  ],
+  "ignore": [
+    "**/target/**",
+    "**/tests/**",
+    "**/benches/**",
+    "output/**"
+  ],
+  "reporters": [
+    "console",
+    "json"
+  ],
+  "format": [
+    "rust",
+    "python"
+  ],
+  "output": "target/jscpd"
+}

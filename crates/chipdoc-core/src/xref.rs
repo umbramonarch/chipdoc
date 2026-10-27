@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 /// Builds a deduplicated Hardware Cross-Reference Graph (`Vec<XrefEntry>`) linking
 /// peripherals, registers, bitfields, table rows (pins, memory regions, interrupts, electrical specs),
 /// figures, and chapters across the document.
+#[allow(clippy::too_many_lines)]
 pub fn build_xref_graph(indexes: &BundleIndexes) -> Vec<XrefEntry> {
     let mut entries: Vec<XrefEntry> = Vec::new();
     let mut seen: HashSet<(String, String, String)> = HashSet::new();

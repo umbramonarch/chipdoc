@@ -346,6 +346,7 @@ pub struct ConvertConfig {
     pub update_claudeignore: bool,
     pub figure_dpi: f32,
     pub pdfium_lib_dir: Option<PathBuf>,
+    pub feature_overrides: Option<String>,
 }
 
 impl ConvertConfig {
@@ -362,6 +363,7 @@ impl ConvertConfig {
             update_claudeignore: true,
             figure_dpi: 200.0,
             pdfium_lib_dir: None,
+            feature_overrides: None,
         }
     }
 }

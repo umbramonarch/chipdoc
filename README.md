@@ -117,13 +117,48 @@ claude plugin install chipdoc@chipdoc
 
 ---
 
-## Development & Verification
+## Environment Variables
+
+Copy [`.env.example`](.env.example) to `.env` for local overrides (`.env` is gitignored):
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PDFIUM_DYNAMIC_LIB_PATH` / `PDFIUM_LIB_PATH` | `./bin` | Directory containing `pdfium.dll` / `libpdfium.so` / `libpdfium.dylib`. |
+| `CHIPDOC_ALLOW_RAW_PDF` | `0` | Set to `1` to bypass the `PreToolUse` raw PDF guard hook when binary inspection is needed. |
+| `CHIPDOC_LOG` | `info` | Minimum structured log level (`trace`, `debug`, `info`, `warn`, `error`). |
+| `CHIPDOC_LOG_FORMAT` | `compact` | Structured log format (`compact`, `json`, `kv`). |
+| `CHIPDOC_FEATURES` | *(defaults)* | Runtime feature flag overrides (`+strict_table_grid,-visual_bitbox_dedup`). |
+| `TRACEPARENT` | *(generated)* | W3C Trace Context header (`00-<trace-id>-<span-id>-<flags>`). |
+| `CHIPDOC_METRICS_PATH` | *(unset)* | Export Prometheus (`*.prom`) or OpenTelemetry JSON (`*.json`) stage metrics. |
+| `SENTRY_DSN` / `CHIPDOC_ERROR_REPORT_PATH` | *(unset)* | Sentry DSN or local JSON sink for contextualized error envelopes and breadcrumbs. |
+| `CHIPDOC_ANALYTICS_ENABLED` | `0` | Opt-in product analytics toggle (`0` = disabled no-op). |
+
+---
+
+## Architecture & Observability
+
+- **[Architecture Overview](docs/architecture.md)**: End-to-end 8-stage conversion pipeline, coordinate normalization, register bit-box deduplication, and 1-turn query engine internals.
+- **[Deployment & Observability Guide](docs/deployment-observability.md)**: Structured logging, PII/secret redaction, W3C distributed tracing, Prometheus/OTel metrics, runtime feature flags, and Sentry error tracking.
+- **[Operational Runbooks](docs/runbooks/README.md)**: Step-by-step incident triage playbooks for PDFium binding, table corruption, OOM mitigation, and stale bundle caches.
+- **[Security Policy](SECURITY.md)**: Vulnerability disclosure, untrusted PDF sandboxing, and secret hygiene.
+
+---
+
+## Development, Quality & Hygiene Gates
 
 ```powershell
+# Format, strict Clippy lints (complexity & line-count gates), and full test suite
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Repository hygiene, dependency drift, and AGENTS.md synchronization gates
+python scripts/check_repo_hygiene.py
+python scripts/check_workspace_deps.py
+python scripts/validate_agents_md.py
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for contributor guidelines, test naming conventions, and pre-commit hook setup.
 
 ## License
 

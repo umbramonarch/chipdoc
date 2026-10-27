@@ -1,4 +1,6 @@
 use anyhow::{Context, Result};
+use chipdoc_core::features::FeatureFlags;
+use chipdoc_core::logging::{init_global_logger, LogFormat};
 use chipdoc_core::model::ConvertConfig;
 use chipdoc_core::pdf_loader::parse_page_range_expr;
 use chipdoc_core::query::{
@@ -20,6 +22,14 @@ struct Cli {
     /// Optional directory containing pdfium.dll / libpdfium.so / libpdfium.dylib
     #[arg(long, global = true)]
     pdfium_dir: Option<PathBuf>,
+
+    /// Runtime feature flag overrides (e.g. `+strict_table_grid,-visual_bitbox_dedup`)
+    #[arg(long, global = true)]
+    features: Option<String>,
+
+    /// Structured log output format (`compact`, `json`, or `kv`)
+    #[arg(long, global = true)]
+    log_format: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -263,6 +273,19 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let logger = init_global_logger();
+    let active_flags = FeatureFlags::from_env_and_overrides(cli.features.as_deref());
+    let resolved_format = cli
+        .log_format
+        .as_deref()
+        .map(LogFormat::from_str_lossy)
+        .unwrap_or_else(|| logger.format());
+    log::debug!(
+        target: "chipdoc::cli",
+        "Initialized CLI (log_format={}, features={:?})",
+        resolved_format,
+        active_flags.as_map()
+    );
 
     match cli.command {
         Commands::Convert {
@@ -294,6 +317,7 @@ fn main() -> Result<()> {
                     update_claudeignore: !no_claudeignore,
                     figure_dpi: dpi,
                     pdfium_lib_dir: cli.pdfium_dir.clone(),
+                    feature_overrides: cli.features.clone(),
                 };
 
                 let bundle = convert_pdf(&cfg)
@@ -312,6 +336,7 @@ fn main() -> Result<()> {
                 let mut cfg = ConvertConfig::new(input_pdf.clone(), out.clone());
                 cfg.lazy_figures = lazy_figures;
                 cfg.pdfium_lib_dir = cli.pdfium_dir.clone();
+                cfg.feature_overrides = cli.features.clone();
 
                 let bundle = convert_pdf(&cfg)
                     .with_context(|| format!("Failed to ensure '{}'", input_pdf.display()))?;
@@ -334,70 +359,7 @@ fn main() -> Result<()> {
         }
 
         Commands::Status { workspace, compact } => {
-            let st = scan_workspace_status(&workspace);
-            if compact {
-                if st.bundles.is_empty() && st.unconverted_pdfs.is_empty() {
-                    return Ok(());
-                }
-                if !st.bundles.is_empty() {
-                    let items: Vec<String> = st
-                        .bundles
-                        .iter()
-                        .map(|b| {
-                            format!(
-                                "`{}` ({}pp, {} regs, {} tables)",
-                                b.bundle_dir.display(),
-                                b.metadata.converted_pages,
-                                b.sanity.registers_indexed,
-                                b.sanity.tables_extracted
-                            )
-                        })
-                        .collect();
-                    println!("chipdoc bundles ready: {}", items.join(", "));
-                }
-                if !st.unconverted_pdfs.is_empty() {
-                    let pdfs: Vec<String> = st
-                        .unconverted_pdfs
-                        .iter()
-                        .map(|p| format!("`{}`", p.display()))
-                        .collect();
-                    println!(
-                        "unconverted PDFs (run `chipdoc ensure <pdf>` before reading): {}",
-                        pdfs.join(", ")
-                    );
-                }
-                println!("Prefer 1-turn CLI queries: `chipdoc reg <name|hex>`, `chipdoc table <q> --show`, `chipdoc xref <sym>`, `chipdoc page <N>`.");
-                return Ok(());
-            }
-
-            println!("=== chipdoc Workspace Status ({}) ===", workspace.display());
-            if st.bundles.is_empty() {
-                println!("Converted Bundles : (none)");
-            } else {
-                println!("Converted Bundles ({}):", st.bundles.len());
-                for b in &st.bundles {
-                    println!(
-                        "  [ready] {:<28} | {:>4} pp | {:>4} regs ({:>5} bitfields) | {:>4} tables | {:>5} xrefs | {}",
-                        b.metadata.doc_stem,
-                        b.metadata.converted_pages,
-                        b.sanity.registers_indexed,
-                        b.sanity.bitfields_indexed,
-                        b.sanity.tables_extracted,
-                        b.sanity.xrefs_indexed,
-                        b.bundle_dir.display()
-                    );
-                }
-            }
-            if !st.unconverted_pdfs.is_empty() {
-                println!("\nUnconverted PDFs ({}):", st.unconverted_pdfs.len());
-                for p in &st.unconverted_pdfs {
-                    println!(
-                        "  [pending] {} (run `chipdoc ensure \"{}\"`)",
-                        p.display(),
-                        p.display()
-                    );
-                }
-            }
+            handle_status(&workspace, compact);
         }
 
         Commands::Inspect {
@@ -405,53 +367,7 @@ fn main() -> Result<()> {
             pages,
             max_toc,
         } => {
-            let page_filter = match pages {
-                Some(ref expr) => Some(parse_page_range_expr(expr)?),
-                None => None,
-            };
-            let info = inspect_pdf(&input, page_filter.as_deref(), cli.pdfium_dir.as_deref())?;
-
-            println!("=== PDF Inspection: {} ===", info.metadata.file_name);
-            println!(
-                "Title          : {}",
-                info.metadata.title.as_deref().unwrap_or("-")
-            );
-            println!(
-                "Author         : {}",
-                info.metadata.author.as_deref().unwrap_or("-")
-            );
-            println!(
-                "Subject        : {}",
-                info.metadata.subject.as_deref().unwrap_or("-")
-            );
-            println!(
-                "Keywords       : {}",
-                info.metadata.keywords.as_deref().unwrap_or("-")
-            );
-            println!(
-                "Fingerprint    : {} ({} bytes)",
-                info.metadata.source_hash, info.metadata.source_size_bytes
-            );
-            println!(
-                "Pages          : {} (inspected {})",
-                info.metadata.total_pages, info.metadata.converted_pages
-            );
-            println!("Text Spans     : {}", info.total_spans);
-            println!("Grid Segments  : {}", info.total_grid_segments);
-            println!("Vector Boxes   : {}", info.total_graphics);
-            println!("Raster Images  : {}", info.total_images);
-            println!("TOC Bookmarks  : {}", info.toc.len());
-
-            for entry in info.toc.iter().take(max_toc) {
-                let indent = "  ".repeat(entry.level);
-                println!(
-                    "  {indent}- {} (pp. {}-{})",
-                    entry.title, entry.start_page, entry.end_page
-                );
-            }
-            if info.toc.len() > max_toc {
-                println!("  ... ({} more bookmarks)", info.toc.len() - max_toc);
-            }
+            handle_inspect(&input, pages.as_deref(), max_toc, cli.pdfium_dir.as_deref())?;
         }
 
         Commands::Reg {
@@ -501,29 +417,7 @@ fn main() -> Result<()> {
         } => {
             let (bundles, page_expr) =
                 resolve_target_and_query(&arg1, arg2.as_deref(), bundle.as_deref())?;
-            if bundles.is_empty() {
-                anyhow::bail!("No converted bundle found for page lookup");
-            }
-            let multi = bundles.len() > 1;
-            let mut matched_outputs = Vec::new();
-            for b in &bundles {
-                let out = query_pages_formatted(b, &page_expr, max_lines)?;
-                if !out.starts_with("No converted section covers page(s)") {
-                    if multi {
-                        let bname = b.file_name().and_then(|s| s.to_str()).unwrap_or("bundle");
-                        matched_outputs.push(format!("=== Bundle: {bname} ===\n{out}"));
-                    } else {
-                        matched_outputs.push(out);
-                    }
-                }
-            }
-            if matched_outputs.is_empty() {
-                println!("No converted section covers page(s) '{page_expr}'.");
-            } else {
-                for out in matched_outputs {
-                    print!("{out}");
-                }
-            }
+            handle_page_query(&bundles, &page_expr, max_lines)?;
         }
 
         Commands::Xref {
@@ -576,6 +470,156 @@ fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn handle_status(workspace: &Path, compact: bool) {
+    let st = scan_workspace_status(workspace);
+    if compact {
+        if st.bundles.is_empty() && st.unconverted_pdfs.is_empty() {
+            return;
+        }
+        if !st.bundles.is_empty() {
+            let items: Vec<String> = st
+                .bundles
+                .iter()
+                .map(|b| {
+                    format!(
+                        "`{}` ({}pp, {} regs, {} tables)",
+                        b.bundle_dir.display(),
+                        b.metadata.converted_pages,
+                        b.sanity.registers_indexed,
+                        b.sanity.tables_extracted
+                    )
+                })
+                .collect();
+            println!("chipdoc bundles ready: {}", items.join(", "));
+        }
+        if !st.unconverted_pdfs.is_empty() {
+            let pdfs: Vec<String> = st
+                .unconverted_pdfs
+                .iter()
+                .map(|p| format!("`{}`", p.display()))
+                .collect();
+            println!(
+                "unconverted PDFs (run `chipdoc ensure <pdf>` before reading): {}",
+                pdfs.join(", ")
+            );
+        }
+        println!("Prefer 1-turn CLI queries: `chipdoc reg <name|hex>`, `chipdoc table <q> --show`, `chipdoc xref <sym>`, `chipdoc page <N>`.");
+        return;
+    }
+
+    println!("=== chipdoc Workspace Status ({}) ===", workspace.display());
+    if st.bundles.is_empty() {
+        println!("Converted Bundles : (none)");
+    } else {
+        println!("Converted Bundles ({}):", st.bundles.len());
+        for b in &st.bundles {
+            println!(
+                "  [ready] {:<28} | {:>4} pp | {:>4} regs ({:>5} bitfields) | {:>4} tables | {:>5} xrefs | {}",
+                b.metadata.doc_stem,
+                b.metadata.converted_pages,
+                b.sanity.registers_indexed,
+                b.sanity.bitfields_indexed,
+                b.sanity.tables_extracted,
+                b.sanity.xrefs_indexed,
+                b.bundle_dir.display()
+            );
+        }
+    }
+    if !st.unconverted_pdfs.is_empty() {
+        println!("\nUnconverted PDFs ({}):", st.unconverted_pdfs.len());
+        for p in &st.unconverted_pdfs {
+            println!(
+                "  [pending] {} (run `chipdoc ensure \"{}\"`)",
+                p.display(),
+                p.display()
+            );
+        }
+    }
+}
+
+fn handle_inspect(
+    input: &Path,
+    pages: Option<&str>,
+    max_toc: usize,
+    pdfium_dir: Option<&Path>,
+) -> Result<()> {
+    let page_filter = match pages {
+        Some(expr) => Some(parse_page_range_expr(expr)?),
+        None => None,
+    };
+    let info = inspect_pdf(input, page_filter.as_deref(), pdfium_dir)?;
+
+    println!("=== PDF Inspection: {} ===", info.metadata.file_name);
+    println!(
+        "Title          : {}",
+        info.metadata.title.as_deref().unwrap_or("-")
+    );
+    println!(
+        "Author         : {}",
+        info.metadata.author.as_deref().unwrap_or("-")
+    );
+    println!(
+        "Subject        : {}",
+        info.metadata.subject.as_deref().unwrap_or("-")
+    );
+    println!(
+        "Keywords       : {}",
+        info.metadata.keywords.as_deref().unwrap_or("-")
+    );
+    println!(
+        "Fingerprint    : {} ({} bytes)",
+        info.metadata.source_hash, info.metadata.source_size_bytes
+    );
+    println!(
+        "Pages          : {} (inspected {})",
+        info.metadata.total_pages, info.metadata.converted_pages
+    );
+    println!("Text Spans     : {}", info.total_spans);
+    println!("Grid Segments  : {}", info.total_grid_segments);
+    println!("Vector Boxes   : {}", info.total_graphics);
+    println!("Raster Images  : {}", info.total_images);
+    println!("TOC Bookmarks  : {}", info.toc.len());
+
+    for entry in info.toc.iter().take(max_toc) {
+        let indent = "  ".repeat(entry.level);
+        println!(
+            "  {indent}- {} (pp. {}-{})",
+            entry.title, entry.start_page, entry.end_page
+        );
+    }
+    if info.toc.len() > max_toc {
+        println!("  ... ({} more bookmarks)", info.toc.len() - max_toc);
+    }
+    Ok(())
+}
+
+fn handle_page_query(bundles: &[PathBuf], page_expr: &str, max_lines: usize) -> Result<()> {
+    if bundles.is_empty() {
+        anyhow::bail!("No converted bundle found for page lookup");
+    }
+    let multi = bundles.len() > 1;
+    let mut matched_outputs = Vec::new();
+    for b in bundles {
+        let out = query_pages_formatted(b, page_expr, max_lines)?;
+        if !out.starts_with("No converted section covers page(s)") {
+            if multi {
+                let bname = b.file_name().and_then(|s| s.to_str()).unwrap_or("bundle");
+                matched_outputs.push(format!("=== Bundle: {bname} ===\n{out}"));
+            } else {
+                matched_outputs.push(out);
+            }
+        }
+    }
+    if matched_outputs.is_empty() {
+        println!("No converted section covers page(s) '{page_expr}'.");
+    } else {
+        for out in matched_outputs {
+            print!("{out}");
+        }
+    }
     Ok(())
 }
 

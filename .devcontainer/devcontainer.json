@@ -1,0 +1,49 @@
+{
+  "name": "chipdoc Development Container (Rust + PDFium)",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-1-bookworm",
+  "features": {
+    "ghcr.microsoft.com/devcontainers/features/python:1": {
+      "version": "3.11",
+      "installTools": true
+    },
+    "ghcr.microsoft.com/devcontainers/features/powershell:1": {
+      "version": "latest"
+    },
+    "ghcr.microsoft.com/devcontainers/features/common-utils:2": {
+      "installZsh": true,
+      "upgradePackages": true
+    }
+  },
+  "containerEnv": {
+    "PDFIUM_DYNAMIC_LIB_PATH": "${containerWorkspaceFolder}/bin",
+    "PDFIUM_LIB_PATH": "${containerWorkspaceFolder}/bin",
+    "CHIPDOC_LOG": "info",
+    "CHIPDOC_LOG_FORMAT": "compact",
+    "CHIPDOC_FEATURES": "parallel_page_extraction,visual_bitbox_dedup,diagram_label_suppression,multipage_table_stitching,hardware_xref_graph",
+    "RUST_BACKTRACE": "1",
+    "CARGO_TERM_COLOR": "always"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "vadimcn.vscode-lldb",
+        "ms-python.python",
+        "bierner.markdown-mermaid"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "clippy",
+        "rust-analyzer.check.extraArgs": [
+          "--all-targets",
+          "--",
+          "-D",
+          "warnings"
+        ],
+        "editor.formatOnSave": true
+      }
+    }
+  },
+  "postCreateCommand": "pwsh scripts/fetch_pdfium.ps1 && cargo check --workspace",
+  "remoteUser": "vscode"
+}

@@ -147,6 +147,7 @@ dependencies = [
  "anyhow",
  "chipdoc-core",
  "clap",
+ "log",
  "regex",
  "serde_json",
 ]
@@ -156,6 +157,7 @@ name = "chipdoc-core"
 version = "1.1.0"
 dependencies = [
  "image",
+ "log",
  "memchr",
  "pdfium-render",
  "rayon",

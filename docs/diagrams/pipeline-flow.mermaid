@@ -1,0 +1,40 @@
+flowchart TD
+    subgraph External["External Runtime & Storage Boundaries"]
+        PDF[("Input Technical PDF\n(Datasheet / TRM / Errata)")]
+        PDFium[["PDFium Native Library\n(pdfium.dll / libpdfium.so)"]]
+        Disk[("Agent Documentation Bundle\noutput/{doc_stem}/")]
+        Obs[["Observability Sinks\n(Structured Logs / Metrics / Sentry)"]]
+    end
+
+    subgraph Pipeline["chipdoc-core 8-Stage Conversion Pipeline"]
+        S0["Stage 0: FNV-1a Fingerprint Check\n(pdf_loader::compute_pdf_fingerprint)\n<0.2ms 3-window 128KiB hash vs meta.json"]
+        S1["Stage 1: PDF Ingestion & Primitives\n(pdf_loader::load_pdf_document)\nExtract TOC, TextSpans, GridSegments, BBoxes"]
+        S2["Stage 2: Parallel Page Cleaning\n(cleaner::clean_pages)\nStrip running headers/footers, normalize Unicode & subscripts"]
+        S3A["Stage 3a: Geometric Table Reconstruction\n(tables::extract_page_tables)\nVector grid + coordinate alignment, header flattening"]
+        S3B["Stage 3b: Register Bit-Box Deduplication\n(registers::suppress_visual_register_bitboxes)\nCondense 16/32-bit visual bit-grids into 1-line summary"]
+        S3C["Stage 3c: Figure & Diagram Suppression\n(figures::detect_page_figures)\nCluster vector/raster BBoxes, suppress floating labels"]
+        S4["Stage 4: Ordered Block Assembly\n(stitcher::assemble_page_blocks)\nMerge prose, tables, register headers & figure anchors"]
+        S5["Stage 5: Cross-Page Table Stitching\n(stitcher::stitch_multipage_tables)\nJoin '(continued)' tables across page boundaries"]
+        S6["Stage 6: Bookmark Section Sharding & Xref Graph\n(stitcher::compute_section_shards + xref::build_xref_entries)\nBuild sections/*.md + index/{sections,tables,registers,figures,xref}.tsv"]
+        S7["Stage 7: Cropped Figure PNG Rendering\n(pdf_loader::render_detected_figures)\nRender 200 DPI PNGs to assets/figures/ (or defer via --lazy-figures)"]
+        S8["Stage 8: Sanity Scoring & Bundle Emission\n(sanity::compute_sanity_report + emitter::write_agent_bundle)\nWrite INDEX.md, meta.json, .claudeignore"]
+    end
+
+    PDF --> S0
+    S0 -- "Cache Hit (<2ms)" --> Disk
+    S0 -- "Cache Miss / --force" --> S1
+    PDFium <--> S1
+    S1 --> S2
+    S2 --> S3A
+    S2 --> S3B
+    S2 --> S3C
+    S3A --> S4
+    S3B --> S4
+    S3C --> S4
+    S4 --> S5
+    S5 --> S6
+    S6 --> S7
+    PDFium <--> S7
+    S7 --> S8
+    S8 --> Disk
+    S8 -. "Telemetry / Sanity Score" .-> Obs

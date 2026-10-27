@@ -1,6 +1,12 @@
-# Rust / Cargo build artifacts
+# Rust / Cargo build, coverage & profiling artifacts
 /target/
 **/*.rs.bk
+*.profraw
+*.profdata
+lcov.info
+cobertura.xml
+flamegraph.svg
+perf.data*
 
 # Runtime PDFium shared libraries
 /bin/*.dll
@@ -11,13 +17,23 @@
 /libpdfium.dylib
 
 # Local PDF test corpus (keep README.md tracked)
-/samples/*.pdf
+/samples/*
+!/samples/README.md
 
-# Temporary output directory (`output/` is tracked in git; `.claudeignore` excludes `output/` from prompt context)
+# Generated Agent Documentation Bundles & local telemetry sinks
+/output/
 /out/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
 
 # Environment & IDE
 .env
+.env.*
+!.env.example
 .vscode/
 .idea/
 *.swp

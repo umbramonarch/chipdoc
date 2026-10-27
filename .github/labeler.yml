@@ -1,0 +1,46 @@
+# Configuration for actions/labeler@v5
+# Automatically labels Pull Requests based on modified file paths
+
+"area: core":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/chipdoc-core/**"
+
+"area: cli":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/chipdoc-cli/**"
+
+"area: plugin":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".claude-plugin/**"
+          - "hooks/**"
+          - "skills/**"
+
+"area: ci":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "scripts/**"
+          - "deny.toml"
+          - "cliff.toml"
+          - "sonar-project.properties"
+
+"area: docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "README.md"
+          - "AGENTS.md"
+          - "CHANGELOG.md"
+          - "samples/README.md"
+
+"type: chore":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - ".editorconfig"
+          - ".gitignore"
+          - ".gitattributes"

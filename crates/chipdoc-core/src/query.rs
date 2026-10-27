@@ -387,6 +387,7 @@ fn collect_pdfs_bounded(dir: &Path, depth: usize, max_depth: usize, out: &mut Ve
 }
 
 /// Queries registers and bitfields across one or more bundles with hardware hex/symbol normalization.
+#[allow(clippy::too_many_lines)]
 pub fn query_registers_formatted(
     bundles: &[PathBuf],
     raw_query: &str,

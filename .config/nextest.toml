@@ -1,0 +1,27 @@
+[profile.default]
+retries = { backoff = "exponential", count = 2, delay = "1s" }
+slow-timeout = { period = "30s", terminate-after = 3 }
+status-level = "pass"
+final-status-level = "flaky"
+failure-output = "immediate-final"
+success-output = "never"
+
+[profile.default.junit]
+path = "target/nextest/default/junit.xml"
+report-name = "chipdoc-test-suite"
+store-success-output = false
+store-failure-output = true
+
+[profile.ci]
+retries = { backoff = "exponential", count = 2, delay = "1s" }
+slow-timeout = { period = "30s", terminate-after = 3 }
+status-level = "pass"
+final-status-level = "flaky"
+failure-output = "immediate-final"
+success-output = "final"
+
+[profile.ci.junit]
+path = "target/nextest/ci/junit.xml"
+report-name = "chipdoc-test-suite"
+store-success-output = true
+store-failure-output = true

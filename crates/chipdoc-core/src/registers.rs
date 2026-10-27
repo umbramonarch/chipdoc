@@ -348,7 +348,7 @@ pub fn is_field_description_table(table: &ExtractedTable) -> bool {
 }
 
 /// Builds a compact 1-line bit-map summary from a `Field Descriptions` table:
-/// e.g. `> **Bit Map**: `[31:4] RESERVED (R/W, 0h)` | `[3:0] CHANID (R/W, 0h)``
+/// e.g. ``> **Bit Map**: `[31:4] RESERVED (R/W, 0h)` | `[3:0] CHANID (R/W, 0h)` ``
 pub fn build_bitmap_summary_from_table(table: &ExtractedTable) -> Option<String> {
     if !is_field_description_table(table) || table.rows.is_empty() {
         return None;

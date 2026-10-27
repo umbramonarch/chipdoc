@@ -91,9 +91,6 @@ pub fn bind_pdfium(explicit_dir: Option<&Path>) -> Result<Pdfium> {
             }
         }
     }
-    candidate_dirs.push(PathBuf::from(
-        r"D:\projects\docling\venv\Lib\site-packages\pypdfium2_raw",
-    ));
 
     for dir in &candidate_dirs {
         let lib_path = Pdfium::pdfium_platform_library_name_at_path(dir);

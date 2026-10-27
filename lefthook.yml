@@ -1,0 +1,26 @@
+# Lefthook configuration for chipdoc
+# Install hooks locally with: `lefthook install`
+
+pre-commit:
+  parallel: false
+  commands:
+    repo-hygiene:
+      run: python scripts/check_repo_hygiene.py
+    workspace-deps:
+      glob: "{Cargo.toml,crates/*/Cargo.toml}"
+      run: python scripts/check_workspace_deps.py
+    validate-agents-md:
+      glob: "{AGENTS.md,README.md,crates/**/*.rs}"
+      run: python scripts/validate_agents_md.py --strict-modules
+    rustfmt:
+      glob: "**/*.rs"
+      run: cargo fmt --all -- --check
+    clippy:
+      glob: "**/*.{rs,toml}"
+      run: cargo clippy --workspace --all-targets -- -D warnings
+
+pre-push:
+  parallel: false
+  commands:
+    cargo-test:
+      run: cargo test --workspace

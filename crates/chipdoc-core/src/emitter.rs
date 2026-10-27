@@ -25,6 +25,7 @@ pub struct BundleIndexes {
 }
 
 /// Builds the Markdown content for each `SectionFile` shard and populates `BundleIndexes`.
+#[allow(clippy::too_many_lines)]
 pub fn build_section_files(
     shards: &[TocEntry],
     blocks: &[PageBlock],

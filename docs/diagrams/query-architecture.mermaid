@@ -1,0 +1,27 @@
+sequenceDiagram
+    autonumber
+    participant Agent as AI Coding Agent (Claude Code)
+    participant Hook as Hybrid Hooks (session_start / pre_read_pdf)
+    participant CLI as chipdoc-cli (1-Turn Subcommands)
+    participant Query as chipdoc-core::query (Normalizer & SIMD Engine)
+    participant Bundle as Bundle Cache (output/{doc_stem}/)
+
+    Note over Agent,Bundle: Phase 1: Session Initialization (<10ms)
+    Agent->>Hook: SessionStart event
+    Hook->>Bundle: Scan output/*/meta.json & workspace *.pdf
+    Bundle-->>Hook: Ready bundle stats (pages, regs, tables, xrefs)
+    Hook-->>Agent: Inject compact bundle inventory into session context
+
+    Note over Agent,Bundle: Phase 2: Raw PDF Read Interception
+    Agent->>Hook: PreToolUse: Read("samples/mspm0c1105_trm.pdf")
+    Hook->>Bundle: Check output/mspm0c1105_trm/INDEX.md
+    Hook-->>Agent: Deny raw PDF Read; redirect to `chipdoc reg / table / xref`
+
+    Note over Agent,Bundle: Phase 3: 1-Turn Domain Query (~150 Tokens)
+    Agent->>CLI: chipdoc reg 0x41C00004 --compact
+    CLI->>Query: query_registers("0x41C00004")
+    Query->>Query: Normalize C/Vendor Hex & Symbols (0x41C00004 <-> 41C00004h)
+    Query->>Bundle: Scan index/registers.tsv + sections/*.md (Rayon + memchr)
+    Bundle-->>Query: Matched register metadata + bitfield rows
+    Query-->>CLI: Formatted Register + Bitfield Markdown table
+    CLI-->>Agent: Deterministic 1-turn answer (offset, reset, bitfields, source page)

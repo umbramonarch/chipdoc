@@ -18,6 +18,16 @@ pub fn detect_page_figures(
     page: &mut RawPageData,
     tables: &[ExtractedTable],
 ) -> (Vec<FigureRegion>, FigureDetectStats) {
+    detect_page_figures_with_options(page, tables, true)
+}
+
+/// Detects hardware figures on a page with optional diagram text-span suppression.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+pub fn detect_page_figures_with_options(
+    page: &mut RawPageData,
+    tables: &[ExtractedTable],
+    suppress_labels: bool,
+) -> (Vec<FigureRegion>, FigureDetectStats) {
     let mut stats = FigureDetectStats::default();
     let lines = assemble_text_lines(&page.spans, 2.5);
     if lines.is_empty() {
@@ -221,11 +231,18 @@ pub fn detect_page_figures(
                     .expand(8.0, 6.0, page.width, page.height);
                 claimed_regions.push(full_bbox);
 
-                // Suppress all text spans inside the figure region (including the caption, since we emit the caption cleanly)
+                // Suppress text spans inside the figure region (or only the caption span when label suppression is disabled)
+                let suppress_bbox = if suppress_labels {
+                    full_bbox
+                } else {
+                    line.bbox
+                };
                 for sp in page.spans.iter_mut() {
-                    if !sp.consumed && full_bbox.contains_center_of(&sp.bbox, 2.0) {
+                    if !sp.consumed && suppress_bbox.contains_center_of(&sp.bbox, 2.0) {
                         sp.consumed = true;
-                        stats.spans_suppressed += 1;
+                        if suppress_labels {
+                            stats.spans_suppressed += 1;
+                        }
                     }
                 }
 

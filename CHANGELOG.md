@@ -6,6 +6,19 @@ All notable changes to this project are listed here. Versions follow
 
 ## [Unreleased]
 
+### Added
+
+- **Observability, Telemetry, Error Tracking & Runtime Feature Flags (`logging.rs`, `telemetry.rs`, `error_tracking.rs`, `features.rs`)**:
+  - Structured logger (`Compact`, `Json`, `KeyValue`) with `log::Log` facade integration (`init_global_logger()`) and automatic PII/credential scrubbing (`redact_sensitive`).
+  - W3C `traceparent` distributed tracing (`TraceContext`, `TraceSpan`), stage latency histograms and counters (`MetricsRegistry` with Prometheus text and OpenTelemetry JSON export via `CHIPDOC_METRICS_PATH`), and strictly opt-in product analytics (`AnalyticsClient`).
+  - Contextualized error tracking (`ErrorTracker`, `Breadcrumb`, `ErrorContextEnvelope`) with bounded breadcrumb ring buffers and Sentry-compatible JSON reporting (`SENTRY_DSN`, `CHIPDOC_ERROR_REPORT_PATH`).
+  - Runtime feature flag infrastructure (`FeatureFlag`, `FeatureFlags`) configurable via `CHIPDOC_FEATURES` and CLI `--features <SPEC>`.
+- **Integration Test Suite, Benchmarks & Quality Gates**:
+  - Multi-page end-to-end synthetic TRM conversion and query integration tests (`crates/chipdoc-core/tests/pipeline_integration_test.rs`) and CLI subcommand integration tests (`crates/chipdoc-cli/tests/cli_integration_test.rs`).
+  - 50-page datasheet pipeline benchmark (`crates/chipdoc-core/benches/pipeline_bench.rs`) and CPU/heap profiling helper (`scripts/profile.ps1`).
+  - Automated repository hygiene (`scripts/check_repo_hygiene.py`), workspace dependency drift (`scripts/check_workspace_deps.py`), and `AGENTS.md` synchronization (`scripts/validate_agents_md.py`) gates wired into pre-commit hooks and CI.
+  - Architecture documentation (`docs/architecture.md`), Mermaid diagrams (`docs/diagrams/*.mermaid`), operational runbooks (`docs/runbooks/*`), deployment observability guide (`docs/deployment-observability.md`), `.env.example`, `CONTRIBUTING.md`, and `SECURITY.md`.
+
 ## [1.1.0] - 2026-10-27
 
 ### Added

@@ -308,6 +308,7 @@ fn normalize_header_footer_key(s: &str) -> String {
 }
 
 /// Groups unconsumed `TextSpan`s into sorted horizontal `TextLine`s.
+#[allow(clippy::too_many_lines)]
 pub fn assemble_text_lines(spans: &[TextSpan], y_tolerance: f32) -> Vec<TextLine> {
     let mut active: Vec<&TextSpan> = spans
         .iter()

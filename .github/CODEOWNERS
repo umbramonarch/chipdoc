@@ -1,0 +1,31 @@
+# Repository Code Owners for chipdoc
+# Each line is a file pattern followed by one or more owners.
+# Default owner for everything in the repository unless a later match takes precedence.
+
+*                               @umbramonarch
+
+# Core PDF extraction, geometry, table reconstruction, register indexing, and query engine
+/crates/chipdoc-core/           @umbramonarch
+
+# CLI binary and command dispatch
+/crates/chipdoc-cli/            @umbramonarch
+
+# Claude Code plugin, hooks, and skills
+/.claude-plugin/                @umbramonarch
+/hooks/                         @umbramonarch
+/skills/                        @umbramonarch
+
+# CI/CD workflows, templates, and repository governance
+/.github/                       @umbramonarch
+/deny.toml                      @umbramonarch
+/cliff.toml                     @umbramonarch
+/sonar-project.properties       @umbramonarch
+
+# Automation scripts and tooling
+/scripts/                       @umbramonarch
+
+# Documentation, architecture, and runbooks
+/docs/                          @umbramonarch
+/AGENTS.md                      @umbramonarch
+/README.md                      @umbramonarch
+/CHANGELOG.md                   @umbramonarch

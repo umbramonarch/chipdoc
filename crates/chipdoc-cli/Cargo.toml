@@ -11,9 +11,18 @@ description = "CLI tool to convert technical and embedded PDFs into grep-ready A
 name = "chipdoc"
 path = "src/main.rs"
 
+[features]
+default = ["telemetry"]
+telemetry = ["chipdoc-core/telemetry"]
+
 [dependencies]
 anyhow.workspace = true
 chipdoc-core = { path = "../chipdoc-core" }
 clap.workspace = true
+log.workspace = true
 regex.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true
+

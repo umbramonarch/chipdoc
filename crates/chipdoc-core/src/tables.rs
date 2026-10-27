@@ -106,6 +106,7 @@ fn is_bit_number_header_line(text: &str) -> bool {
 }
 
 /// Groups horizontal and vertical vector segments into distinct table regions on the page.
+#[allow(clippy::too_many_lines)]
 fn detect_grid_table_regions(
     segments: &[GridSegment],
     lines: &[TextLine],

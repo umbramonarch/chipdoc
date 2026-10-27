@@ -1,0 +1,31 @@
+#!/usr/bin/env sh
+# Git pre-commit hook for chipdoc
+# Enable with: git config core.hooksPath .githooks
+
+set -eu
+
+if command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+else
+    echo "[pre-commit] Error: python3 or python is required to run repository checks." >&2
+    exit 1
+fi
+
+echo "[pre-commit] Running repository hygiene checks..."
+"$PYTHON_BIN" scripts/check_repo_hygiene.py
+
+echo "[pre-commit] Checking Cargo workspace dependency consistency..."
+"$PYTHON_BIN" scripts/check_workspace_deps.py
+
+echo "[pre-commit] Validating AGENTS.md and documentation links..."
+"$PYTHON_BIN" scripts/validate_agents_md.py --strict-modules
+
+echo "[pre-commit] Checking Rust formatting..."
+cargo fmt --all -- --check
+
+echo "[pre-commit] Running Clippy lints..."
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "[pre-commit] All pre-commit checks passed."
