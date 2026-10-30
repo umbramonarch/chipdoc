@@ -3,12 +3,13 @@ use chipdoc_core::features::FeatureFlags;
 use chipdoc_core::logging::{init_global_logger, LogFormat};
 use chipdoc_core::model::ConvertConfig;
 use chipdoc_core::pdf_loader::parse_page_range_expr;
+use chipdoc_core::profile::{load_calibration_probe, CalibrationStatus, DocProfile};
 use chipdoc_core::query::{
     parallel_bundle_search, query_figures_formatted, query_pages_formatted,
-    query_registers_formatted, query_sections_formatted, query_tables_formatted,
+    query_registers_formatted, query_sections_formatted, query_tables_formatted_with_filter,
     query_xref_formatted, resolve_bundles, scan_workspace_status,
 };
-use chipdoc_core::{convert_pdf, inspect_pdf};
+use chipdoc_core::{calibrate_bundle, convert_pdf, inspect_pdf};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
@@ -91,6 +92,28 @@ enum Commands {
         lazy_figures: bool,
     },
 
+    /// Inspect calibration diagnostics or apply a DocProfile to rebuild a bundle from cached IR in <150ms
+    Calibrate {
+        /// Target bundle directory (e.g. `output/<stem>`)
+        bundle: PathBuf,
+
+        /// Display the compact calibration diagnostic probe
+        #[arg(long)]
+        show_probe: bool,
+
+        /// Inline JSON `DocProfile` string to apply
+        #[arg(long)]
+        profile_json: Option<String>,
+
+        /// Path to a JSON `DocProfile` file to apply
+        #[arg(long)]
+        profile_file: Option<PathBuf>,
+
+        /// Accept current default extraction as verified without custom rules
+        #[arg(long)]
+        accept_defaults: bool,
+    },
+
     /// Show converted bundles and unconverted PDFs in the workspace
     Status {
         /// Workspace or output directory to scan
@@ -156,6 +179,10 @@ enum Commands {
         /// Maximum rows to display per inline Markdown table
         #[arg(long, default_value_t = 35)]
         max_rows: usize,
+
+        /// Filter displayed table rows by case-insensitive substring or regex pattern
+        #[arg(long)]
+        row_filter: Option<String>,
 
         /// Maximum matching tables to list
         #[arg(short, long, default_value_t = 15)]
@@ -332,30 +359,29 @@ fn main() -> Result<()> {
             out,
             lazy_figures,
         } => {
-            for input_pdf in inputs {
-                let mut cfg = ConvertConfig::new(input_pdf.clone(), out.clone());
-                cfg.lazy_figures = lazy_figures;
-                cfg.pdfium_lib_dir = cli.pdfium_dir.clone();
-                cfg.feature_overrides = cli.features.clone();
+            handle_ensure(
+                &inputs,
+                &out,
+                lazy_figures,
+                cli.pdfium_dir.clone(),
+                cli.features.clone(),
+            )?;
+        }
 
-                let bundle = convert_pdf(&cfg)
-                    .with_context(|| format!("Failed to ensure '{}'", input_pdf.display()))?;
-                let tag = if bundle.sanity.cache_hit {
-                    "cached"
-                } else {
-                    "converted"
-                };
-                println!(
-                    "[{tag}] {} -> {} ({} pp, {} regs, {} tables, {} xrefs in {}ms)",
-                    input_pdf.display(),
-                    bundle.bundle_dir.display(),
-                    bundle.sanity.converted_pages,
-                    bundle.sanity.registers_indexed,
-                    bundle.sanity.tables_extracted,
-                    bundle.sanity.xrefs_indexed,
-                    bundle.sanity.elapsed_ms,
-                );
-            }
+        Commands::Calibrate {
+            bundle,
+            show_probe,
+            profile_json,
+            profile_file,
+            accept_defaults,
+        } => {
+            handle_calibrate(
+                &bundle,
+                show_probe,
+                profile_json.as_deref(),
+                profile_file.as_deref(),
+                accept_defaults,
+            )?;
         }
 
         Commands::Status { workspace, compact } => {
@@ -389,11 +415,19 @@ fn main() -> Result<()> {
             bundle,
             show,
             max_rows,
+            row_filter,
             limit,
         } => {
             let (bundles, query) =
                 resolve_target_and_query(&arg1, arg2.as_deref(), bundle.as_deref())?;
-            let out = query_tables_formatted(&bundles, &query, show, max_rows, limit)?;
+            let out = query_tables_formatted_with_filter(
+                &bundles,
+                &query,
+                show,
+                max_rows,
+                limit,
+                row_filter.as_deref(),
+            )?;
             print!("{out}");
         }
 
@@ -473,6 +507,96 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn handle_ensure(
+    inputs: &[PathBuf],
+    out: &Path,
+    lazy_figures: bool,
+    pdfium_dir: Option<PathBuf>,
+    features: Option<String>,
+) -> Result<()> {
+    for input_pdf in inputs {
+        let mut cfg = ConvertConfig::new(input_pdf.clone(), out.to_path_buf());
+        cfg.lazy_figures = lazy_figures;
+        cfg.pdfium_lib_dir = pdfium_dir.clone();
+        cfg.feature_overrides = features.clone();
+
+        let bundle = convert_pdf(&cfg)
+            .with_context(|| format!("Failed to ensure '{}'", input_pdf.display()))?;
+        let mode_tag = if bundle.sanity.cache_hit {
+            "cached"
+        } else {
+            "converted"
+        };
+        let cal_tag = bundle.sanity.calibration_status.as_tag();
+        println!(
+            "[{mode_tag}, {cal_tag}] {} -> {} ({} pp, {} regs, {} tables, {} xrefs in {}ms)",
+            input_pdf.display(),
+            bundle.bundle_dir.display(),
+            bundle.sanity.converted_pages,
+            bundle.sanity.registers_indexed,
+            bundle.sanity.tables_extracted,
+            bundle.sanity.xrefs_indexed,
+            bundle.sanity.elapsed_ms,
+        );
+        if !bundle.sanity.cache_hit
+            && bundle.sanity.calibration_status == CalibrationStatus::NeedsCalibration
+        {
+            if let Some(probe) = load_calibration_probe(&bundle.bundle_dir) {
+                print!("{}", probe.format_compact());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_calibrate(
+    bundle_arg: &Path,
+    show_probe: bool,
+    profile_json: Option<&str>,
+    profile_file: Option<&Path>,
+    accept_defaults: bool,
+) -> Result<()> {
+    let resolved = resolve_bundles(bundle_arg)?;
+    let bundle_dir = resolved
+        .first()
+        .context("No bundle directory resolved for calibrate")?;
+
+    if show_probe || (profile_json.is_none() && profile_file.is_none() && !accept_defaults) {
+        if let Some(probe) = load_calibration_probe(bundle_dir) {
+            print!("{}", probe.format_compact());
+        } else {
+            println!(
+                "[calibrated] Bundle `{}` has no pending calibration probe.",
+                bundle_dir.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let profile: DocProfile = if let Some(json_str) = profile_json {
+        serde_json::from_str(json_str).context("Invalid --profile-json payload")?
+    } else if let Some(file_path) = profile_file {
+        let raw = std::fs::read_to_string(file_path)
+            .with_context(|| format!("Failed to read profile file '{}'", file_path.display()))?;
+        serde_json::from_str(&raw).context("Invalid JSON in --profile-file")?
+    } else {
+        DocProfile::default()
+    };
+
+    let updated = calibrate_bundle(bundle_dir, profile, accept_defaults)?;
+    println!(
+        "[calibrated] {} ({} pp, {} regs / {} bitfields, {} tables, {} xrefs in {}ms)",
+        updated.bundle_dir.display(),
+        updated.sanity.converted_pages,
+        updated.sanity.registers_indexed,
+        updated.sanity.bitfields_indexed,
+        updated.sanity.tables_extracted,
+        updated.sanity.xrefs_indexed,
+        updated.sanity.elapsed_ms,
+    );
+    Ok(())
+}
+
 fn handle_status(workspace: &Path, compact: bool) {
     let st = scan_workspace_status(workspace);
     if compact {
@@ -485,8 +609,9 @@ fn handle_status(workspace: &Path, compact: bool) {
                 .iter()
                 .map(|b| {
                     format!(
-                        "`{}` ({}pp, {} regs, {} tables)",
+                        "`{}` [{}] ({}pp, {} regs, {} tables)",
                         b.bundle_dir.display(),
+                        b.sanity.calibration_status.as_tag(),
                         b.metadata.converted_pages,
                         b.sanity.registers_indexed,
                         b.sanity.tables_extracted
@@ -517,7 +642,8 @@ fn handle_status(workspace: &Path, compact: bool) {
         println!("Converted Bundles ({}):", st.bundles.len());
         for b in &st.bundles {
             println!(
-                "  [ready] {:<28} | {:>4} pp | {:>4} regs ({:>5} bitfields) | {:>4} tables | {:>5} xrefs | {}",
+                "  [ready, {}] {:<28} | {:>4} pp | {:>4} regs ({:>5} bitfields) | {:>4} tables | {:>5} xrefs | {}",
+                b.sanity.calibration_status.as_tag(),
                 b.metadata.doc_stem,
                 b.metadata.converted_pages,
                 b.sanity.registers_indexed,

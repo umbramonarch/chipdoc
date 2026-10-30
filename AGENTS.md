@@ -7,24 +7,25 @@
 - `Cargo.toml`: Workspace manifest defining shared dependencies, lints, and release profiles.
 - `clippy.toml`: Workspace Clippy thresholds for cognitive complexity (`35`), function length (`200` lines), and argument count (`8`).
 - `crates/chipdoc-core/`: Core extraction, geometry, table reconstruction, register indexing, cross-reference graph, query engine, observability, and bundle emission library.
-  - `src/lib.rs`: Pipeline orchestrator (`convert_pdf`, `inspect_pdf`) wiring caching, stage spans, feature flags, metrics, and error tracking.
-  - `src/model.rs`: Canonical domain structures (`BBox`, `TextSpan`, `TocEntry`, `ExtractedTable`, `RegisterBitfield`, `FigureRegion`, `XrefEntry`, `ConvertConfig`).
+  - `src/lib.rs`: Pipeline orchestrator (`convert_pdf`, `calibrate_bundle`, `inspect_pdf`) wiring caching, stage spans, feature flags, metrics, and error tracking.
+  - `src/model.rs`: Canonical domain structures (`BBox`, `TextSpan`, `TocEntry`, `ExtractedTable`, `RegisterBitfield`, `FigureRegion`, `XrefEntry`, `PageIndexEntry`, `ConvertConfig`).
+  - `src/profile.rs`: Declarative document profile (`DocProfile`, `CalibrationStatus`, `CalibrationProbe`, `CachedRawIr`), vendor signature discovery (`.chipdoc/profiles/`), hardware concept aliases (`aliases.tsv`), and `<150ms` cached-IR re-calibration.
   - `src/error.rs`: Typed domain error definitions (`ChipdocError`, `Result`).
-  - `src/pdf_loader.rs`: PDFium runtime binding, fast FNV-1a file fingerprinting, metadata & outline (`TOC`) extraction, page text/path/image extraction, and parallel/on-demand figure rendering.
-  - `src/cleaner.rs`: Parallel running header/footer removal, boilerplate stripping, Unicode normalization (`U+2013` -> `-`, `℃` -> `°C`), and subscript kerning spacing (`VIInput` -> `VI Input`).
-  - `src/figures.rs`: Figure caption detection, vector/raster bounding-box clustering, diagram text-span suppression, and cropped PNG region calculation.
+  - `src/pdf_loader.rs`: PDFium runtime binding, fast FNV-1a file fingerprinting, metadata & outline (`TOC`) extraction, internal link TOC recovery, shaded header rectangle detection, page text/path/image extraction, and parallel/on-demand figure rendering.
+  - `src/cleaner.rs`: Parallel running header/footer removal, statistical margin template eviction, boilerplate stripping, Unicode normalization (`U+2013` -> `-`, `℃` -> `°C`), and subscript kerning spacing (`VIInput` -> `VI Input`).
+  - `src/figures.rs`: Figure caption detection, vector/raster bounding-box clustering, prose-safe diagram text-span suppression, and cropped PNG region calculation.
   - `src/tables.rs`: Geometric vector-grid and coordinate-aligned table reconstruction, multi-row header flattening, mid-identifier wrap joining, and navigation column filtering.
-  - `src/registers.rs`: Visual 16-/32-bit register bit-box deduplication, grep-anchored register header formatting, and `registers.tsv` extraction.
+  - `src/registers.rs`: Visual 16-/32-/64-bit register bit-box deduplication, flexible 3/4/5-column bitfield table schemas, grep-anchored register header formatting, and `registers.tsv` extraction.
   - `src/stitcher.rs`: Cross-page `(continued)` table stitching and bookmark-driven section sharding.
   - `src/xref.rs`: Hardware Cross-Reference Graph builder (`index/xref.tsv`) linking peripherals, registers, bitfields, table rows/pins, figures, and chapters.
-  - `src/query.rs`: Multi-bundle discovery, hardware hex/symbol normalizer (`0x400` <-> `400h`, `GPIO_FSUB_0` <-> `GPIO.FSUB_0`), 1-turn domain queries (`reg`, `table`, `section`, `page`, `xref`, `figure`), and parallel SIMD (`memchr` + `rayon`) search.
-  - `src/emitter.rs`: Output writer for `INDEX.md`, `sections/*.md`, `index/*.tsv`, `meta.json`, `.claudeignore`, and `--single-file`.
+  - `src/query.rs`: Multi-bundle discovery, hardware hex/symbol normalizer (`0x400` <-> `400h`, `GPIO_FSUB_0` <-> `GPIO.FSUB_0`), hardware alias expansion, multi-symbol batch queries, 1-turn domain queries (`reg`, `table`, `section`, `page`, `xref`, `figure`), and parallel SIMD (`memchr` + `rayon`) search.
+  - `src/emitter.rs`: Output writer for `INDEX.md`, `sections/*.md`, `index/*.tsv` (`sections.tsv`, `tables.tsv`, `registers.tsv`, `figures.tsv`, `xref.tsv`, `pages.tsv`, `aliases.tsv`), `meta.json`, `.claudeignore`, and `--single-file`.
   - `src/sanity.rs`: Conversion sanity scoring and token-efficiency diagnostics.
   - `src/logging.rs`: Structured logger (`Compact`, `Json`, `KeyValue`) with `log::Log` facade integration and automatic PII/secret redaction (`redact_sensitive`).
   - `src/telemetry.rs`: W3C `traceparent` distributed tracing (`TraceContext`, `TraceSpan`), stage duration metrics (`MetricsRegistry` with Prometheus and OpenTelemetry JSON export), and opt-in analytics (`AnalyticsClient`).
   - `src/error_tracking.rs`: Contextual error tracker (`ErrorTracker`, `Breadcrumb`, `ErrorContextEnvelope`) with ring-buffer breadcrumbs and Sentry-compatible JSON reporting.
   - `src/features.rs`: Runtime feature flag registry (`FeatureFlag`, `FeatureFlags`) configurable via `CHIPDOC_FEATURES` and `--features`.
-- `crates/chipdoc-cli/`: Command-line interface binary (`chipdoc`) implementing `convert`, `ensure`, `status`, `inspect`, `reg`, `table`, `section`, `page`, `xref`, `figure`, and `search`.
+- `crates/chipdoc-cli/`: Command-line interface binary (`chipdoc`) implementing `convert`, `ensure`, `calibrate`, `status`, `inspect`, `reg`, `table`, `section`, `page`, `xref`, `figure`, and `search`.
   - `src/main.rs`: CLI entry point supporting global `--pdfium-dir`, `--features <SPEC>`, and `--log-format <FORMAT>` flags.
 - `.claude-plugin/`, `hooks/`, `scripts/`, `skills/chipdoc/`: Hybrid Claude Code plugin (`SessionStart` bundle discovery hook, `PreToolUse` raw PDF read guard, and `SKILL.md`).
 - `docs/`: Architecture and operational documentation, including [Architecture Overview](docs/architecture.md), [Pipeline Flow Diagram](docs/diagrams/pipeline-flow.mermaid), [Query Architecture Diagram](docs/diagrams/query-architecture.mermaid), [Deployment & Observability](docs/deployment-observability.md), and [Operational Runbooks](docs/runbooks/README.md).

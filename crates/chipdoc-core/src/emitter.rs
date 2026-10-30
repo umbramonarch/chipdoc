@@ -1,15 +1,17 @@
 use crate::error::{ChipdocError, Result};
 use crate::model::{
     ConversionBundle, ConvertConfig, DocMetadata, ExtractedTable, FigureRegion, PageBlock,
-    RegisterBitfield, SanityReport, SectionFile, TocEntry, XrefEntry,
+    PageIndexEntry, RegisterBitfield, SanityReport, SectionFile, TocEntry, XrefEntry,
 };
+use crate::profile::{merged_aliases, DocProfile};
 use crate::registers::{
-    extract_bitfield_from_paragraph, extract_bitfields_from_table,
-    infer_peripheral_from_register_name, infer_peripheral_from_registers_heading,
-    infer_peripheral_name,
+    extract_bitfield_from_paragraph, extract_bitfields_from_table_with_profile,
+    extract_offset_and_reset_from_text, infer_peripheral_from_register_name,
+    infer_peripheral_from_registers_heading, infer_peripheral_name,
 };
 use crate::tables::render_table_markdown;
 use crate::xref::build_xref_graph;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -21,71 +23,92 @@ pub struct BundleIndexes {
     pub registers: Vec<RegisterBitfield>,
     pub figures: Vec<FigureRegion>,
     pub xrefs: Vec<XrefEntry>,
+    pub pages: Vec<PageIndexEntry>,
+    pub aliases: BTreeMap<String, Vec<String>>,
     pub unique_registers_count: usize,
 }
 
 /// Builds the Markdown content for each `SectionFile` shard and populates `BundleIndexes`.
-#[allow(clippy::too_many_lines)]
 pub fn build_section_files(
     shards: &[TocEntry],
     blocks: &[PageBlock],
     doc_meta: &DocMetadata,
 ) -> BundleIndexes {
-    let mut indexes = BundleIndexes::default();
+    build_section_files_with_profile(shards, blocks, doc_meta, &DocProfile::default())
+}
+
+/// Collect blocks belonging to a shard, respecting shared-page split boundaries.
+fn collect_shard_blocks<'a>(
+    shards: &[TocEntry],
+    shard_idx: usize,
+    blocks: &'a [PageBlock],
+) -> (Vec<&'a PageBlock>, usize) {
+    let shard = &shards[shard_idx];
+    let start_split_idx = if shard_idx > 0 && shard.start_page > shards[shard_idx - 1].start_page {
+        find_shard_split_index_on_page(blocks, shard.start_page, shard).filter(|&idx| idx > 0)
+    } else {
+        None
+    };
+
+    let next_shard_opt = shards
+        .get(shard_idx + 1)
+        .filter(|ns| ns.start_page > shard.start_page);
+    let end_split_idx = next_shard_opt
+        .and_then(|ns| find_shard_split_index_on_page(blocks, ns.start_page, ns))
+        .filter(|&idx| idx > 0);
+
+    let effective_end_page = match (next_shard_opt, end_split_idx) {
+        (Some(ns), Some(_)) => ns.start_page,
+        (Some(ns), None) => ns.start_page - 1,
+        (None, _) => shard.end_page,
+    };
+
+    let boundary_page = next_shard_opt.and_then(|ns| end_split_idx.map(|_| ns.start_page));
+    let mut shard_blocks: Vec<&PageBlock> = Vec::new();
+    let mut start_page_seen = 0usize;
+    let mut boundary_page_seen = 0usize;
+
+    for b in blocks {
+        let p = b.page();
+        if p < shard.start_page || p > effective_end_page {
+            continue;
+        }
+        if p == shard.start_page {
+            let cur_idx = start_page_seen;
+            start_page_seen += 1;
+            if start_split_idx.is_some_and(|skip_before| cur_idx < skip_before) {
+                continue;
+            }
+        }
+        if Some(p) == boundary_page {
+            let cur_idx = boundary_page_seen;
+            boundary_page_seen += 1;
+            if end_split_idx.is_some_and(|limit| cur_idx >= limit) {
+                continue;
+            }
+        }
+        shard_blocks.push(b);
+    }
+
+    (shard_blocks, effective_end_page)
+}
+
+/// Profile-aware section file and TSV index builder.
+#[allow(clippy::too_many_lines)]
+pub fn build_section_files_with_profile(
+    shards: &[TocEntry],
+    blocks: &[PageBlock],
+    doc_meta: &DocMetadata,
+    profile: &DocProfile,
+) -> BundleIndexes {
+    let mut indexes = BundleIndexes {
+        aliases: merged_aliases(profile),
+        ..BundleIndexes::default()
+    };
     let mut seen_registers = std::collections::HashSet::new();
 
     for (shard_idx, shard) in shards.iter().enumerate() {
-        let start_split_idx = if shard_idx > 0
-            && shard.start_page > shards[shard_idx - 1].start_page
-        {
-            find_shard_split_index_on_page(blocks, shard.start_page, shard).filter(|&idx| idx > 0)
-        } else {
-            None
-        };
-
-        let next_shard_opt = shards
-            .get(shard_idx + 1)
-            .filter(|ns| ns.start_page > shard.start_page);
-        let end_split_idx = next_shard_opt
-            .and_then(|ns| find_shard_split_index_on_page(blocks, ns.start_page, ns))
-            .filter(|&idx| idx > 0);
-
-        let effective_end_page = match (next_shard_opt, end_split_idx) {
-            (Some(ns), Some(_)) => ns.start_page,
-            (Some(ns), None) => ns.start_page - 1,
-            (None, _) => shard.end_page,
-        };
-
-        let boundary_page = next_shard_opt.and_then(|ns| end_split_idx.map(|_| ns.start_page));
-        let mut shard_blocks: Vec<&PageBlock> = Vec::new();
-        let mut start_page_seen = 0usize;
-        let mut boundary_page_seen = 0usize;
-
-        for b in blocks {
-            let p = b.page();
-            if p < shard.start_page || p > effective_end_page {
-                continue;
-            }
-            if p == shard.start_page {
-                let cur_idx = start_page_seen;
-                start_page_seen += 1;
-                if let Some(skip_before) = start_split_idx {
-                    if cur_idx < skip_before {
-                        continue;
-                    }
-                }
-            }
-            if Some(p) == boundary_page {
-                let cur_idx = boundary_page_seen;
-                boundary_page_seen += 1;
-                if let Some(limit) = end_split_idx {
-                    if cur_idx >= limit {
-                        continue;
-                    }
-                }
-            }
-            shard_blocks.push(b);
-        }
+        let (shard_blocks, effective_end_page) = collect_shard_blocks(shards, shard_idx, blocks);
 
         if shard_blocks.is_empty() {
             continue;
@@ -121,7 +144,8 @@ pub fn build_section_files(
         ));
         md_lines.push(String::new());
 
-        let mut active_peripheral = infer_peripheral_name(&shard.title);
+        let shard_peripheral = infer_peripheral_name(&shard.title);
+        let mut active_peripheral = shard_peripheral.clone();
         let mut active_register = String::new();
         let mut active_offset = String::new();
         let mut active_reset = String::new();
@@ -129,13 +153,32 @@ pub fn build_section_files(
         let mut shard_tables = 0usize;
         let mut shard_regs = 0usize;
         let mut shard_figs = 0usize;
+        let mut current_page_span: Option<(usize, usize)> = None;
 
         for block in shard_blocks {
+            let blk_page = block.page();
+            if current_page_span.map(|(p, _)| p) != Some(blk_page) {
+                if let Some((prev_page, start_line)) = current_page_span {
+                    indexes.pages.push(PageIndexEntry {
+                        page_number: prev_page,
+                        section_file: file_rel_path.clone(),
+                        start_line,
+                        end_line: md_lines.len(),
+                    });
+                }
+                md_lines.push(format!("<!-- page: {blk_page} -->"));
+                current_page_span = Some((blk_page, md_lines.len()));
+            }
             match block {
                 PageBlock::Heading {
                     level, text, page, ..
                 } => {
                     let hashes = "#".repeat((*level + 1).clamp(2, 6));
+                    // Clear active register context on any non-register section heading so bitfields
+                    // never bleed into an earlier register across subsection boundaries.
+                    active_register.clear();
+                    active_offset.clear();
+                    active_reset.clear();
                     if *level <= 2 {
                         let inferred = infer_peripheral_name(text);
                         if inferred != "SYS" {
@@ -143,7 +186,12 @@ pub fn build_section_files(
                         }
                     } else if *level == 3 {
                         if let Some(inferred) = infer_peripheral_from_registers_heading(text) {
-                            active_peripheral = inferred;
+                            if shard_peripheral == "SYS"
+                                || inferred.starts_with(shard_peripheral.as_str())
+                                || shard_peripheral.starts_with(inferred.as_str())
+                            {
+                                active_peripheral = inferred;
+                            }
                         }
                     }
                     md_lines.push(format!("{hashes} {text} (p. {page})"));
@@ -158,7 +206,12 @@ pub fn build_section_files(
                     page,
                     ..
                 } => {
-                    let periph = if peripheral != "SYS" && !peripheral.is_empty() {
+                    let reg_prefix = infer_peripheral_from_register_name(register);
+                    let periph = if shard_peripheral != "SYS"
+                        && reg_prefix.as_deref() == Some(shard_peripheral.as_str())
+                    {
+                        shard_peripheral.clone()
+                    } else if peripheral != "SYS" && !peripheral.is_empty() {
                         if active_peripheral != "SYS"
                             && active_peripheral.len() > peripheral.len()
                             && active_peripheral.starts_with(peripheral.as_str())
@@ -170,8 +223,7 @@ pub fn build_section_files(
                     } else if active_peripheral != "SYS" && !active_peripheral.is_empty() {
                         active_peripheral.clone()
                     } else {
-                        infer_peripheral_from_register_name(register)
-                            .unwrap_or_else(|| "SYS".to_string())
+                        reg_prefix.unwrap_or_else(|| "SYS".to_string())
                     };
                     active_peripheral = periph.clone();
                     active_register = register.clone();
@@ -195,6 +247,22 @@ pub fn build_section_files(
                     md_lines.push(String::new());
                 }
                 PageBlock::Paragraph { text, page, .. } => {
+                    let (para_off, para_rst) = extract_offset_and_reset_from_text(text);
+                    if let Some(off) = para_off {
+                        if !active_offset.is_empty() && off != active_offset {
+                            // A new Address offset appeared without a RegisterHeading; clear stale active_register
+                            active_register.clear();
+                            active_offset.clear();
+                            active_reset.clear();
+                        }
+                    }
+                    if let Some(rst) = para_rst {
+                        if !active_register.is_empty()
+                            && (active_reset.is_empty() || active_reset == "N/A")
+                        {
+                            active_reset = rst;
+                        }
+                    }
                     let para_line = md_lines.len() + 1;
                     if let Some(bf) = extract_bitfield_from_paragraph(
                         text,
@@ -231,7 +299,7 @@ pub fn build_section_files(
                             .and_then(|c| c.split_whitespace().nth(2))
                             .unwrap_or("REG")
                     };
-                    let bitfields = extract_bitfields_from_table(
+                    let bitfields = extract_bitfields_from_table_with_profile(
                         &indexed_table,
                         &active_peripheral,
                         reg_name,
@@ -247,6 +315,7 @@ pub fn build_section_files(
                         },
                         &file_rel_path,
                         table_start_line,
+                        &profile.registers,
                     );
                     indexes.registers.extend(bitfields);
                     indexes.tables.push(indexed_table);
@@ -267,6 +336,15 @@ pub fn build_section_files(
                     shard_figs += 1;
                 }
             }
+        }
+
+        if let Some((prev_page, start_line)) = current_page_span {
+            indexes.pages.push(PageIndexEntry {
+                page_number: prev_page,
+                section_file: file_rel_path.clone(),
+                start_line,
+                end_line: md_lines.len(),
+            });
         }
 
         let line_count = md_lines.len();
@@ -548,6 +626,32 @@ pub fn write_agent_bundle(
     }
     write_file(&index_dir.join("xref.tsv"), &xref_tsv)?;
 
+    // 6b. Write `index/pages.tsv` (Exact Page-to-Section Line Map)
+    let mut pages_tsv = String::from("page\tsection_file\tstart_line\tend_line\n");
+    for p in &indexes.pages {
+        pages_tsv.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            p.page_number, p.section_file, p.start_line, p.end_line
+        ));
+    }
+    write_file(&index_dir.join("pages.tsv"), &pages_tsv)?;
+
+    // 6c. Write `index/aliases.tsv` (Hardware Concept Alias Map)
+    let alias_map = if indexes.aliases.is_empty() {
+        crate::profile::default_hardware_aliases()
+    } else {
+        indexes.aliases.clone()
+    };
+    let mut aliases_tsv = String::from("alias\ttargets\n");
+    for (alias, targets) in &alias_map {
+        aliases_tsv.push_str(&format!(
+            "{}\t{}\n",
+            sanitize_tsv(alias),
+            sanitize_tsv(&targets.join(","))
+        ));
+    }
+    write_file(&index_dir.join("aliases.tsv"), &aliases_tsv)?;
+
     // 7. Ensure `.claudeignore` protects prompt cache if requested
     if config.update_claudeignore {
         let _ = ensure_claudeignore_entry(&config.output_root);
@@ -780,8 +884,20 @@ fn create_dir(path: &Path) -> Result<()> {
 }
 
 fn write_file(path: &Path, content: &str) -> Result<()> {
-    fs::write(path, content.as_bytes()).map_err(|source| ChipdocError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+    if let Err(first_err) = fs::write(path, content.as_bytes()) {
+        let _ = fs::remove_file(path);
+        let bak = path.with_extension("old_mmap");
+        let _ = fs::rename(path, &bak);
+        let res = fs::write(path, content.as_bytes()).map_err(|source| ChipdocError::Io {
+            path: path.to_path_buf(),
+            source: if source.raw_os_error() == first_err.raw_os_error() {
+                first_err
+            } else {
+                source
+            },
+        });
+        let _ = fs::remove_file(&bak);
+        return res;
+    }
+    Ok(())
 }

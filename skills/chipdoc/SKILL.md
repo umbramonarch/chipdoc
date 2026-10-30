@@ -15,7 +15,7 @@ convert PDFs locally at zero LLM token cost into a **Hierarchical Agent Document
 (`INDEX.md` + `index/*.tsv` + `sections/*.md` + `assets/figures/*.png`) and retrieve exact
 hardware facts in a **single CLI call**.
 
-## 1. Check Workspace & Ensure Bundles Exist
+## 1. Check Workspace, Ensure Bundles, & Calibrate Once (If Needed)
 
 Before searching or reading documentation, check which bundles are already indexed or ensure a
 PDF is converted (cached hits return in **<2 ms** and automatically configure `.claudeignore`
@@ -29,29 +29,43 @@ chipdoc status
 chipdoc ensure path/to/manual.pdf --lazy-figures
 ```
 
+### First-Use Calibration Protocol (Idempotent, `<150 ms`)
+
+- If `chipdoc ensure` outputs `[cached, calibrated]` or `[converted, auto_verified]`, **do not calibrate**; proceed directly to 1-turn queries.
+- If `chipdoc ensure` prints `[CALIBRATION NEEDED]` (for example, an unfamiliar vendor layout with custom register headings, 3-column bitfield tables, or unbookmarked chapters), inspect the sample lines in the printed probe and run `chipdoc calibrate` **once**:
+  ```bash
+  # Apply custom regexes, bitfield column mappings, or hardware concept aliases in <150ms from cached IR
+  chipdoc calibrate output/<stem> --profile-json '{"vendor_signature":"nordic","aliases":{"I2C":["TWIM","TWIS"]}}'
+
+  # Or mark default extraction as verified if no custom rules are needed
+  chipdoc calibrate output/<stem> --accept-defaults
+  ```
+- Calibration saves `output/<stem>/profile.json` and `.chipdoc/profiles/<vendor_sig>.json`, stamps `calibration_status = "agent_calibrated"` in `meta.json`, and deletes `raw_ir.json` so subsequent calls never ask for calibration again.
+
 ## 2. Use 1-Turn Domain Queries ("Build the Lever")
 
 Prefer `chipdoc` domain subcommands over multi-turn `Grep` + `Read` loops. Every subcommand
 accepts either a `<query>` (searching all bundles in `./output`) or `<bundle_dir> <query>`,
-and automatically normalizes C hex (`0x400`, `0x41C00004`) to vendor hex (`400h`, `41C00004h`)
-and compound C macro names (`GPIO_FSUB_0`, `GPIO.FSUB_0`):
+normalizes C hex (`0x400`, `0x41C00004`) to vendor hex (`400h`, `41C00004h`), expands hardware
+concept aliases (`I2C`, `SPI`, `UART`, `CLOCK`, `PIN`, `DMA`), and supports comma-separated
+batch queries:
 
 ```bash
-# 1. Register, Bitfield, or Hex Offset Lookup (returns offset, reset, and all bitfields in 1 turn)
+# 1. Register, Bitfield, Hex Offset, or Multi-Symbol Batch Lookup (1 turn)
 chipdoc reg FSUB_0
-chipdoc reg GPIO_FSUB_0
-chipdoc reg 0x41C00004
+chipdoc reg "FSUB_0, FSUB_1, 0x41C00004"
 chipdoc reg output/mspm0c1105_trm BOOTCFG0 --compact
 
-# 2. Table Lookup + Inline Markdown Rendering (memory maps, pinouts, electrical specs)
+# 2. Table Lookup + Inline Markdown Rendering + Row Filtering
 chipdoc table "Memory Map" --show
+chipdoc table "Pin Attributes" --show --row-filter "PA27|PA28"
 chipdoc table output/mspm0c1105_datasheet "Operating Conditions" --show
 
-# 3. Cross-Reference Graph Traversal (links a peripheral, pin, or signal across all chapters)
+# 3. Cross-Reference Graph Traversal (supports single symbol, alias, or comma-separated batch)
 chipdoc xref ADC0
-chipdoc xref PA27
+chipdoc xref "PA27, PA10"
 
-# 4. Exact PDF Page or Chapter Section Extraction
+# 4. Exact PDF Page or Chapter Section Extraction (uses index/pages.tsv)
 chipdoc page output/mspm0c1105_trm 564
 chipdoc section output/mspm0c1105_trm "gpio" --max-lines 120
 

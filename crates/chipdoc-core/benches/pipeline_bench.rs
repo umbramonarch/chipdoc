@@ -69,6 +69,7 @@ fn span(text: &str, x0: f32, y0: f32, x1: f32, y1: f32, font_size: f32, is_bold:
         is_bold,
         is_mono: false,
         consumed: false,
+        is_vertical: false,
     }
 }
 
@@ -247,6 +248,7 @@ fn build_synthetic_50_page_datasheet() -> (DocMetadata, Vec<TocEntry>, Vec<RawPa
             grid_segments,
             graphic_bboxes: Vec::new(),
             image_bboxes: Vec::new(),
+            links: Vec::new(),
         });
     }
 

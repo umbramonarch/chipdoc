@@ -44,9 +44,16 @@ def main() -> int:
     bundle_dir = project_dir / "output" / stem
 
     if (bundle_dir / "meta.json").is_file() and (bundle_dir / "INDEX.md").is_file():
+        cal_tag = "calibrated"
+        try:
+            meta_data = json.loads((bundle_dir / "meta.json").read_text(encoding="utf-8"))
+            cal_raw = meta_data.get("sanity", {}).get("calibration_status", "uncalibrated")
+            cal_tag = "calibrated" if cal_raw in ("agent_calibrated", "auto_verified") else cal_raw
+        except Exception:
+            pass
         reason = (
             f"[chipdoc] Blocked raw PDF Read on '{file_path_str}': an indexed Agent Documentation Bundle "
-            f"already exists at 'output/{stem}/'. Reading raw PDFs wastes thousands of vision tokens. "
+            f"[{cal_tag}] already exists at 'output/{stem}/'. Reading raw PDFs wastes thousands of vision tokens. "
             f"Query the bundle in 1 turn using:\n"
             f"  - `chipdoc reg output/{stem} <REG_OR_0xOFFSET>`\n"
             f"  - `chipdoc table output/{stem} \"<KEYWORD>\" --show`\n"

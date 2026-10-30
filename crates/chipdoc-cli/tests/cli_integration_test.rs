@@ -349,4 +349,35 @@ fn test_cli_end_to_end_subcommands() {
     let search_out = run_chipdoc(&["search", bundle_str, "CHANID", "--compact"]);
     assert!(search_out.contains("registers.tsv"));
     assert!(search_out.contains("CHANID"));
+
+    // 9. table --row-filter, multi-symbol reg/xref batch queries, and calibrate subcommand
+    let filtered_table_out = run_chipdoc(&[
+        "table",
+        bundle_str,
+        "Memory Map",
+        "--show",
+        "--row-filter",
+        "PA27",
+    ]);
+    assert!(filtered_table_out.contains("PA27"));
+    assert!(!filtered_table_out.contains("PA10"));
+    assert!(filtered_table_out.contains("Showing 1 of 2 rows matching 'PA27'"));
+
+    let batch_xref_out = run_chipdoc(&["xref", bundle_str, "PA27, PA10"]);
+    assert!(batch_xref_out.contains("PA27"));
+    assert!(batch_xref_out.contains("PA10"));
+
+    let calibrate_out = run_chipdoc(&[
+        "calibrate",
+        bundle_str,
+        "--profile-json",
+        r#"{"vendor_signature":"demo_vendor","aliases":{"EVENT_BUS":["FSUB_0"]}}"#,
+    ]);
+    assert!(calibrate_out.contains("[calibrated]"));
+
+    let alias_reg_out = run_chipdoc(&["reg", bundle_str, "EVENT_BUS"]);
+    assert!(alias_reg_out.contains("GPIO.FSUB_0"));
+
+    let status_after_cal = run_chipdoc(&["status", ws_str, "--compact"]);
+    assert!(status_after_cal.contains("[calibrated]"));
 }

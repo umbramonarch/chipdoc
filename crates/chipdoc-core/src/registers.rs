@@ -1,4 +1,5 @@
 use crate::model::{BBox, ExtractedTable, RegisterBitfield, TextLine, TextSpan};
+use crate::profile::{BitfieldColumnMap, RegisterProfile};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -18,14 +19,24 @@ pub struct ParsedRegisterHeading {
 /// Detects whether a `TextLine` is a register definition heading and extracts its metadata.
 pub fn parse_register_heading(line: &TextLine) -> Option<ParsedRegisterHeading> {
     static RE_REG_HEADING: OnceLock<Regex> = OnceLock::new();
+    static RE_REG_PREFIX_HEADING: OnceLock<Regex> = OnceLock::new();
     let re = RE_REG_HEADING.get_or_init(|| {
         Regex::new(
             r"^(\d+(?:\.\d+){1,5})\s+([A-Za-z0-9_]+(?:\[[A-Za-z0-9_]+\])?)(?:\s+Register)?\s*\(\s*Offset\s*=\s*([0-9A-Fa-fxhXH]+(?:\s*\+\s*formula)?)\s*\)\s*(?:\[\s*[Rr]eset\s*=\s*([0-9A-Fa-fxhXH]+)\s*\])?",
         )
         .expect("valid regex")
     });
+    let re_prefix = RE_REG_PREFIX_HEADING.get_or_init(|| {
+        Regex::new(
+            r"^(?i)Register\s+(\d+(?:[-\.]\d+)*)\s*[:\.]?\s*([A-Za-z0-9_]+(?:\[[A-Za-z0-9_]+\])?)\s*\(\s*(?:Offset\s*[:=]\s*)?([0-9A-Fa-fxhXH]+)\s*\)(?:\s*\[\s*[Rr]eset\s*[:=]\s*([0-9A-Fa-fxhXH]+)\s*\])?",
+        )
+        .expect("valid regex")
+    });
 
-    let caps = re.captures(line.text.trim())?;
+    let trimmed = line.text.trim();
+    let caps = re
+        .captures(trimmed)
+        .or_else(|| re_prefix.captures(trimmed))?;
     let section_num = caps.get(1)?.as_str().to_string();
     let register_name = caps.get(2)?.as_str().to_string();
     let offset = caps
@@ -57,9 +68,110 @@ pub fn parse_register_heading_with_lookahead(
     lines: &[TextLine],
     idx: usize,
 ) -> Option<ParsedRegisterHeading> {
+    parse_register_heading_with_profile(lines, idx, &RegisterProfile::default())
+}
+
+fn looks_like_hex_offset_token(s: &str) -> bool {
+    let t = s.trim();
+    (t.starts_with("0x") || t.starts_with("0X") || t.ends_with('h') || t.ends_with('H'))
+        && t.chars().any(|c| c.is_ascii_hexdigit())
+}
+
+fn match_custom_heading_regexes(
+    line: &TextLine,
+    reg_profile: &RegisterProfile,
+) -> (Option<ParsedRegisterHeading>, Option<(String, String)>) {
+    let trimmed = line.text.trim();
+    for pat in &reg_profile.heading_regexes {
+        let Ok(re_custom) = Regex::new(pat) else {
+            continue;
+        };
+        if let Some(caps) = re_custom.captures(trimmed) {
+            let named_reg = caps.name("name").or_else(|| caps.name("register"));
+            let named_off = caps.name("offset");
+            let named_rst = caps.name("reset");
+            let named_sec = caps.name("sec").or_else(|| caps.name("section"));
+            if let (Some(r), Some(o)) = (named_reg, named_off) {
+                return (
+                    Some(ParsedRegisterHeading {
+                        section_num: named_sec
+                            .map(|m| m.as_str().to_string())
+                            .unwrap_or_default(),
+                        register_name: r.as_str().trim().to_string(),
+                        offset: o.as_str().trim().to_string(),
+                        reset: named_rst
+                            .map(|m| m.as_str().trim().to_string())
+                            .unwrap_or_else(|| "N/A".to_string()),
+                        bbox: line.bbox,
+                        lines_consumed: 1,
+                    }),
+                    None,
+                );
+            }
+            if let Some(r) = named_reg {
+                return (
+                    None,
+                    Some((
+                        named_sec
+                            .map(|m| m.as_str().to_string())
+                            .unwrap_or_default(),
+                        r.as_str().trim().to_string(),
+                    )),
+                );
+            }
+            let groups: Vec<&str> = (1..caps.len())
+                .filter_map(|i| caps.get(i).map(|m| m.as_str().trim()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if groups.len() >= 2 && looks_like_hex_offset_token(groups[groups.len() - 1]) {
+                let off = groups[groups.len() - 1].to_string();
+                let reg = groups[groups.len() - 2].to_string();
+                let sec = if groups.len() >= 3 {
+                    groups[0].to_string()
+                } else {
+                    String::new()
+                };
+                return (
+                    Some(ParsedRegisterHeading {
+                        section_num: sec,
+                        register_name: reg,
+                        offset: off,
+                        reset: "N/A".to_string(),
+                        bbox: line.bbox,
+                        lines_consumed: 1,
+                    }),
+                    None,
+                );
+            } else if let Some(&first) = groups.first() {
+                let (sec, reg) =
+                    if groups.len() >= 2 && first.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                        (first.to_string(), groups[1].to_string())
+                    } else {
+                        (String::new(), first.to_string())
+                    };
+                return (None, Some((sec, reg)));
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Profile-aware register heading parser supporting custom heading/offset/reset regexes.
+#[allow(clippy::too_many_lines)]
+pub fn parse_register_heading_with_profile(
+    lines: &[TextLine],
+    idx: usize,
+    reg_profile: &RegisterProfile,
+) -> Option<ParsedRegisterHeading> {
     let line = &lines[idx];
     if let Some(inline) = parse_register_heading(line) {
         return Some(inline);
+    }
+
+    let trimmed = line.text.trim();
+    let (custom_inline, custom_candidate) = match_custom_heading_regexes(line, reg_profile);
+    if let Some(parsed) = custom_inline {
+        return Some(parsed);
     }
 
     static RE_PAREN_REG_HEADING: OnceLock<Regex> = OnceLock::new();
@@ -72,7 +184,7 @@ pub fn parse_register_heading_with_lookahead(
 
     let re_head = RE_PAREN_REG_HEADING.get_or_init(|| {
         Regex::new(
-            r"^(\d+(?:\.\d+){1,5})\s+.+?\(\s*([A-Z][A-Za-z0-9_x]{1,28}(?:\s+\d{1,2})?)\s*\)(?:\s*\([^)]*\))?\s*$",
+            r"^(\d+(?:\.\d+){1,5})\s+.+?\(\s*([A-Z][A-Za-z0-9_x]{1,28}(?:\s+[A-Za-z0-9_x]{1,20})?)\s*\)(?:\s*(?:\([^)]*\)|\[[^\]]*\]))*\s*$",
         )
         .expect("valid regex")
     });
@@ -80,13 +192,13 @@ pub fn parse_register_heading_with_lookahead(
         .get_or_init(|| Regex::new(r"^(\d+(?:\.\d+){1,5})\s+[A-Z]").expect("valid regex"));
     let re_wrapped_paren = RE_WRAPPED_PAREN_REG.get_or_init(|| {
         Regex::new(
-            r"^(?:[A-Za-z0-9_/\-\s\[\]]{0,45}?)?\(\s*([A-Z][A-Za-z0-9_x]{2,28}(?:\s+\d{1,2})?)\s*\)\s*$",
+            r"^(?:[A-Za-z0-9_/\-\s\[\]]{0,45}?)?\(\s*([A-Z][A-Za-z0-9_x]{2,28}(?:\s+[A-Za-z0-9_x]{1,20})?)\s*\)(?:\s*(?:\([^)]*\)|\[[^\]]*\]))*\s*$",
         )
         .expect("valid regex")
     });
     let re_unnum_paren = RE_UNNUM_PAREN_REG.get_or_init(|| {
         Regex::new(
-            r"^[A-Z][A-Za-z0-9_/\-\s]{3,80}\(\s*([A-Z][A-Za-z0-9_x]{2,28}(?:\s+\d{1,2})?)\s*\)\s*$",
+            r"^[A-Z][A-Za-z0-9_/\-\s]{3,80}\(\s*([A-Z][A-Za-z0-9_x]{2,28}(?:\s+[A-Za-z0-9_x]{1,20})?)\s*\)(?:\s*(?:\([^)]*\)|\[[^\]]*\]))*\s*$",
         )
         .expect("valid regex")
     });
@@ -98,23 +210,35 @@ pub fn parse_register_heading_with_lookahead(
     });
     let re_off = RE_ADDR_OFFSET.get_or_init(|| {
         Regex::new(
-            r"(?i)^Address(?:\s+offset)?\s*:\s*(0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h|n\s*\*\s*\d+(?:\s*\+\s*\d+)?)",
+            r"(?i)^(?:Address(?:\s+offset)?|Offset)\s*[:=]\s*(0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h|n\s*\*\s*\d+(?:\s*\+\s*\d+)?)",
         )
         .expect("valid regex")
     });
     let re_rst = RE_RESET_VAL.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:(?:System|Backup\s+domain|Power[-\s]on(?:\s+reset)?(?:\s*\(POR\))?|POR)\s+)?(?:Reset(?:\s+value)?|POR|Read\s+only)\s*[:=]\s*(0x[0-9A-Fa-fXx]+(?:\s+[0-9A-Fa-fXx]{2,4})*|0b[01Xx]+(?:\s+[01Xx]{4})*|[0-9A-Fa-fXx]+h)",
+            r"(?i)^(?:(?:System|Backup\s+domain|RTC\s+domain|VDD\s+domain|VCORE\s+domain|Power[-\s]on(?:\s+reset)?(?:\s*\(POR\))?|POR)\s+)?(?:Reset(?:\s+value)?|POR|Read\s+only)\s*[:=]\s*(0x[0-9A-Fa-fXx]+(?:\s+[0-9A-Fa-fXx]{2,4})*|0b[01Xx]+(?:\s+[01Xx]{4})*|[0-9A-Fa-fXx]+h)",
         )
         .expect("valid regex")
     });
 
-    let trimmed = line.text.trim();
+    let custom_off_res: Vec<Regex> = reg_profile
+        .offset_line_regexes
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect();
+    let custom_rst_res: Vec<Regex> = reg_profile
+        .reset_line_regexes
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect();
+
     let (section_num, register_name, lines_consumed, bbox, max_offset_lookahead) =
-        if let Some(caps) = re_head.captures(trimmed) {
+        if let Some((sec, reg)) = custom_candidate {
+            (sec, reg, 1usize, line.bbox, 30usize)
+        } else if let Some(caps) = re_head.captures(trimmed) {
             let sec = caps.get(1)?.as_str().to_string();
-            let reg = caps.get(2)?.as_str().replace(' ', "");
-            (sec, reg, 1usize, line.bbox, 22usize)
+            let reg = normalize_captured_register_mnemonic(caps.get(2)?.as_str())?;
+            (sec, reg, 1usize, line.bbox, 30usize)
         } else if let Some(sec_caps) = re_sec_prefix.captures(trimmed) {
             let mut matched_wrapped = None;
             if idx + 1 < lines.len() {
@@ -122,10 +246,13 @@ pub fn parse_register_heading_with_lookahead(
                 let v_gap = next_line.bbox.y0 - line.bbox.y1;
                 if v_gap <= 16.0 {
                     if let Some(wcaps) = re_wrapped_paren.captures(next_line.text.trim()) {
-                        let sec = sec_caps.get(1)?.as_str().to_string();
-                        let reg = wcaps.get(1)?.as_str().replace(' ', "");
-                        matched_wrapped =
-                            Some((sec, reg, 2usize, line.bbox.union(&next_line.bbox), 22usize));
+                        if let Some(reg) =
+                            normalize_captured_register_mnemonic(wcaps.get(1)?.as_str())
+                        {
+                            let sec = sec_caps.get(1)?.as_str().to_string();
+                            matched_wrapped =
+                                Some((sec, reg, 2usize, line.bbox.union(&next_line.bbox), 30usize));
+                        }
                     }
                 }
             }
@@ -145,17 +272,17 @@ pub fn parse_register_heading_with_lookahead(
             }
         } else if line.is_bold || line.font_size >= 10.5 {
             let ucaps = re_unnum_paren.captures(trimmed)?;
-            let reg = ucaps.get(1)?.as_str().replace(' ', "");
+            let reg = normalize_captured_register_mnemonic(ucaps.get(1)?.as_str())?;
             if !reg.contains('_') {
                 return None;
             }
-            (String::new(), reg, 1usize, line.bbox, 6usize)
+            (String::new(), reg, 1usize, line.bbox, 8usize)
         } else {
             return None;
         };
 
     let start_look = idx + lines_consumed;
-    let end = (start_look + 22).min(lines.len());
+    let end = (start_look + 35).min(lines.len());
     let mut found_offset: Option<String> = None;
     let mut found_reset: Option<String> = None;
 
@@ -164,20 +291,41 @@ pub fn parse_register_heading_with_lookahead(
             break;
         }
         let t = next_line.text.trim();
+        let is_heading_style = next_line.is_bold || next_line.font_size >= 10.5;
         if re_head.is_match(t)
-            || re_sec_prefix.is_match(t)
-            || ((next_line.is_bold || next_line.font_size >= 10.5) && re_unnum_paren.is_match(t))
+            || (is_heading_style && !t.ends_with('.') && re_sec_prefix.is_match(t))
+            || (is_heading_style && re_unnum_paren.is_match(t))
         {
             break;
         }
         if found_offset.is_none() {
             if let Some(oc) = re_off.captures(t) {
                 found_offset = oc.get(1).map(|m| m.as_str().replace(' ', ""));
+            } else {
+                for cre in &custom_off_res {
+                    if let Some(oc) = cre.captures(t) {
+                        found_offset = oc
+                            .get(1)
+                            .or_else(|| oc.get(0))
+                            .map(|m| m.as_str().replace(' ', ""));
+                        break;
+                    }
+                }
             }
         }
         if found_reset.is_none() {
             if let Some(rc) = re_rst.captures(t) {
                 found_reset = rc.get(1).map(|m| m.as_str().replace(' ', ""));
+            } else {
+                for cre in &custom_rst_res {
+                    if let Some(rc) = cre.captures(t) {
+                        found_reset = rc
+                            .get(1)
+                            .or_else(|| oc_first(&rc))
+                            .map(|m| m.as_str().replace(' ', ""));
+                        break;
+                    }
+                }
             }
         }
         if found_offset.is_some() && found_reset.is_some() {
@@ -196,6 +344,89 @@ pub fn parse_register_heading_with_lookahead(
         bbox,
         lines_consumed,
     })
+}
+
+fn oc_first<'a>(caps: &'a regex::Captures<'a>) -> Option<regex::Match<'a>> {
+    caps.get(0)
+}
+
+fn normalize_captured_register_mnemonic(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.contains(' ') {
+        return Some(trimmed.to_string());
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2
+        && (trimmed.contains('_') || parts[1].chars().all(|c| c.is_ascii_digit()))
+        && parts.iter().all(|p| {
+            p.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == 'x')
+        })
+    {
+        Some(parts.join(""))
+    } else {
+        None
+    }
+}
+
+/// Checks if a heading string matches a register heading pattern `(section_num, register_name)`
+/// so cross-page register headings (where `Address offset:` sits on the next page) can be promoted.
+pub fn parse_register_heading_candidate_text(text: &str) -> Option<(String, String)> {
+    static RE_CAND_HEAD: OnceLock<Regex> = OnceLock::new();
+    static RE_CAND_UNNUM: OnceLock<Regex> = OnceLock::new();
+    let re_head = RE_CAND_HEAD.get_or_init(|| {
+        Regex::new(
+            r"^(\d+(?:\.\d+){1,5})\s+.+?\(\s*([A-Z][A-Za-z0-9_x]{1,28}(?:\s+[A-Za-z0-9_x]{1,20})?)\s*\)(?:\s*(?:\([^)]*\)|\[[^\]]*\]))*\s*$",
+        )
+        .expect("valid regex")
+    });
+    let re_unnum = RE_CAND_UNNUM.get_or_init(|| {
+        Regex::new(
+            r"^[A-Z][A-Za-z0-9_/\-\s]{3,80}\(\s*([A-Z][A-Za-z0-9_x]{2,28}(?:\s+[A-Za-z0-9_x]{1,20})?)\s*\)(?:\s*(?:\([^)]*\)|\[[^\]]*\]))*\s*$",
+        )
+        .expect("valid regex")
+    });
+    let t = text.trim();
+    if let Some(caps) = re_head.captures(t) {
+        let sec = caps.get(1)?.as_str().to_string();
+        let reg = normalize_captured_register_mnemonic(caps.get(2)?.as_str())?;
+        return Some((sec, reg));
+    }
+    if let Some(caps) = re_unnum.captures(t) {
+        let reg = normalize_captured_register_mnemonic(caps.get(1)?.as_str())?;
+        if reg.contains('_') {
+            return Some((String::new(), reg));
+        }
+    }
+    None
+}
+
+/// Scans a paragraph's text for `Address offset:` and `Reset value:` metadata.
+pub fn extract_offset_and_reset_from_text(text: &str) -> (Option<String>, Option<String>) {
+    static RE_OFF_SCAN: OnceLock<Regex> = OnceLock::new();
+    static RE_RST_SCAN: OnceLock<Regex> = OnceLock::new();
+    let re_off = RE_OFF_SCAN.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:Address(?:\s+offset)?|Offset)\s*[:=]\s*(0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h|n\s*\*\s*\d+(?:\s*\+\s*\d+)?)",
+        )
+        .expect("valid regex")
+    });
+    let re_rst = RE_RST_SCAN.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:(?:System|Backup\s+domain|RTC\s+domain|VDD\s+domain|VCORE\s+domain|Power[-\s]on(?:\s+reset)?(?:\s*\(POR\))?|POR)\s+)?(?:Reset(?:\s+value)?|POR|Read\s+only)\s*[:=]\s*(0x[0-9A-Fa-fXx]+(?:\s+[0-9A-Fa-fXx]{2,4})*|0b[01Xx]+(?:\s+[01Xx]{4})*|[0-9A-Fa-fXx]+h)",
+        )
+        .expect("valid regex")
+    });
+
+    let offset = re_off
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().replace(' ', ""));
+    let reset = re_rst
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().replace(' ', ""));
+    (offset, reset)
 }
 
 fn synthesize_register_id_from_title(title: &str) -> String {
@@ -229,20 +460,38 @@ pub fn suppress_visual_register_bitboxes(
     lines: &[TextLine],
     tables: &[ExtractedTable],
 ) -> usize {
+    suppress_visual_register_bitboxes_with_profile(
+        spans,
+        lines,
+        tables,
+        &RegisterProfile::default(),
+    )
+}
+
+/// Profile-aware visual register bit-box deduplicator supporting 16/32/64-bit descending
+/// and ascending bit headers and custom access tokens.
+pub fn suppress_visual_register_bitboxes_with_profile(
+    spans: &mut [TextSpan],
+    lines: &[TextLine],
+    tables: &[ExtractedTable],
+    reg_profile: &RegisterProfile,
+) -> usize {
     static RE_BIT_ROW: OnceLock<Regex> = OnceLock::new();
     static RE_ACCESS_ROW: OnceLock<Regex> = OnceLock::new();
     static RE_CONCAT_ACCESS: OnceLock<Regex> = OnceLock::new();
     static RE_FOOTNOTE_TOK: OnceLock<Regex> = OnceLock::new();
 
     let re_bits = RE_BIT_ROW.get_or_init(|| {
-        // Matches lines of consecutive bit numbers like "31 30 29 28 27 26 25 24..." or "15 14 13 12 ... 0"
-        Regex::new(r"^(?:31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4)\b")
-            .expect("valid regex")
+        // Matches lines of consecutive bit numbers like "63 62 61 60...", "31 30 29 28...", "15 14 13 12...", or ascending "0 1 2 3 4 5 6 7"
+        Regex::new(
+            r"^(?:63\s+62\s+61\s+60|47\s+46\s+45\s+44|31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4|0\s+1\s+2\s+3(?:\s+4\s+5\s+6\s+7)?|8\s+9\s+10\s+11|16\s+17\s+18\s+19)\b",
+        )
+        .expect("valid regex")
     });
     let re_access = RE_ACCESS_ROW.get_or_init(|| {
-        // Matches lines made of access-reset tokens like "R/W-0h", "R/W-", "WK-0h", "K-0h", "0h"
+        // Matches lines made of access-reset tokens like "R/W-0h", "WARL", "W1C", "RO", "RW", "0h"
         Regex::new(
-            r"^(?:(?:R/W|RO|WO|RW1C|W1C|WK|RC|RS|R|W|K)(?:-[0-9A-Fa-fXx]*h?)?|[0-9A-Fa-fXx]+h)\s*(?:(?:R/W|RO|WO|RW1C|W1C|WK|RC|RS|R|W|K)(?:-[0-9A-Fa-fXx]*h?)?|[0-9A-Fa-fXx]+h|\s)*$",
+            r"^(?:(?:R/W|RO|WO|RW1C|RW1S|W1C|W1S|WARL|WLRL|WPRI|WK|RC|RS|RW|HS|HC|R|W|K)(?:-[0-9A-Fa-fXx]*h?)?|[0-9A-Fa-fXx]+h)\s*(?:(?:R/W|RO|WO|RW1C|RW1S|W1C|W1S|WARL|WLRL|WPRI|WK|RC|RS|RW|HS|HC|R|W|K)(?:-[0-9A-Fa-fXx]*h?)?|[0-9A-Fa-fXx]+h|\s)*$",
         )
         .expect("valid regex")
     });
@@ -279,7 +528,7 @@ pub fn suppress_visual_register_bitboxes(
                 // Also if there is a Field Descriptions table below this line on the same page,
                 // everything between the initial `31 30 29 28` bit row and the `Table X-Y` caption is part of the visual bit-box.
                 let above_field_table = tables.iter().any(|tb| {
-                    is_field_description_table(tb)
+                    is_field_description_table_with_profile(tb, reg_profile)
                         && tb.bbox.y0 >= lines[j].bbox.y0 - 2.0
                         && (tb.bbox.y0 - region.y0) <= 260.0
                 });
@@ -292,6 +541,10 @@ pub fn suppress_visual_register_bitboxes(
                             || tok == "Res."
                             || re_concat_access.is_match(tok)
                             || re_footnote_tok.is_match(tok)
+                            || reg_profile
+                                .access_tokens
+                                .iter()
+                                .any(|ct| ct.eq_ignore_ascii_case(tok))
                             || (tok
                                 .chars()
                                 .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -324,7 +577,8 @@ pub fn suppress_visual_register_bitboxes(
             if !sp.consumed && reg_box.contains_center_of(&sp.bbox, 2.5) {
                 // Only suppress if it's not inside an ExtractedTable that is a Field Descriptions table
                 let in_field_table = tables.iter().any(|tb| {
-                    is_field_description_table(tb) && tb.bbox.contains_center_of(&sp.bbox, 1.0)
+                    is_field_description_table_with_profile(tb, reg_profile)
+                        && tb.bbox.contains_center_of(&sp.bbox, 1.0)
                 });
                 if !in_field_table {
                     sp.consumed = true;
@@ -336,30 +590,157 @@ pub fn suppress_visual_register_bitboxes(
     bitbox_regions.len()
 }
 
-/// Checks whether an extracted table is a Register Field Descriptions table
-/// (`Bit | Field | Type | Reset | Description`).
-pub fn is_field_description_table(table: &ExtractedTable) -> bool {
-    if table.headers.len() < 4 {
-        return false;
+/// Resolves the column mapping for a Register Field Descriptions table (supporting 3-column,
+/// 4/5-column standard, reordered `Field | Bits | ...`, and explicit `BitfieldColumnMap` profiles).
+pub fn resolve_bitfield_columns(
+    table: &ExtractedTable,
+    reg_profile: &RegisterProfile,
+) -> Option<BitfieldColumnMap> {
+    if let Some(ref map) = reg_profile.bitfield_columns {
+        if table.headers.len() >= map.min_cols {
+            return Some(map.clone());
+        }
     }
-    let h0 = table.headers[0].to_ascii_lowercase();
-    let h1 = table.headers[1].to_ascii_lowercase();
-    (h0.contains("bit") || h0.contains("bits")) && (h1.contains("field") || h1.contains("name"))
+
+    let n = table.headers.len();
+    if n < 3 {
+        return None;
+    }
+
+    let low: Vec<String> = table
+        .headers
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+
+    let bits_col = low
+        .iter()
+        .take(3)
+        .position(|h| h.contains("bit") || h.contains("bits"))?;
+    let field_col = low
+        .iter()
+        .take(3)
+        .enumerate()
+        .find(|&(idx, h)| {
+            idx != bits_col
+                && (h.contains("field") || h.contains("name") || h == "symbol" || h == "id")
+        })
+        .map(|(idx, _)| idx)?;
+
+    if n == 3 {
+        let h2 = &low[2];
+        if bits_col < 2
+            && field_col < 2
+            && (h2.contains("desc") || h2.contains("function") || h2.contains("value"))
+        {
+            return Some(BitfieldColumnMap {
+                bits_col,
+                field_col,
+                access_col: None,
+                reset_col: None,
+                desc_col: 2,
+                min_cols: 3,
+            });
+        }
+        return None;
+    }
+
+    let access_col = low
+        .iter()
+        .enumerate()
+        .find(|&(idx, h)| {
+            idx != bits_col
+                && idx != field_col
+                && (h.contains("type")
+                    || h.contains("access")
+                    || h.contains("r/w")
+                    || h == "rw"
+                    || h.contains("mode"))
+        })
+        .map(|(idx, _)| idx)
+        .or(Some(2));
+
+    let reset_col = low
+        .iter()
+        .enumerate()
+        .find(|&(idx, h)| {
+            idx != bits_col
+                && idx != field_col
+                && Some(idx) != access_col
+                && (h.contains("reset") || h.contains("default") || h.contains("init"))
+        })
+        .map(|(idx, _)| idx)
+        .or(Some(3));
+
+    let desc_col = low
+        .iter()
+        .enumerate()
+        .find(|&(idx, h)| {
+            idx != bits_col
+                && idx != field_col
+                && Some(idx) != access_col
+                && Some(idx) != reset_col
+                && (h.contains("desc") || h.contains("function"))
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or_else(|| n.saturating_sub(1));
+
+    Some(BitfieldColumnMap {
+        bits_col,
+        field_col,
+        access_col,
+        reset_col,
+        desc_col,
+        min_cols: 4,
+    })
+}
+
+/// Checks whether an extracted table is a Register Field Descriptions table
+/// (`Bit | Field | Type | Reset | Description`, 3-column `Bits | Field | Description`, or reordered).
+pub fn is_field_description_table(table: &ExtractedTable) -> bool {
+    is_field_description_table_with_profile(table, &RegisterProfile::default())
+}
+
+/// Profile-aware check for Register Field Descriptions tables.
+pub fn is_field_description_table_with_profile(
+    table: &ExtractedTable,
+    reg_profile: &RegisterProfile,
+) -> bool {
+    resolve_bitfield_columns(table, reg_profile).is_some()
 }
 
 /// Builds a compact 1-line bit-map summary from a `Field Descriptions` table:
 /// e.g. ``> **Bit Map**: `[31:4] RESERVED (R/W, 0h)` | `[3:0] CHANID (R/W, 0h)` ``
 pub fn build_bitmap_summary_from_table(table: &ExtractedTable) -> Option<String> {
-    if !is_field_description_table(table) || table.rows.is_empty() {
+    build_bitmap_summary_from_table_with_profile(table, &RegisterProfile::default())
+}
+
+/// Profile-aware builder for a compact 1-line bit-map summary from a `Field Descriptions` table.
+pub fn build_bitmap_summary_from_table_with_profile(
+    table: &ExtractedTable,
+    reg_profile: &RegisterProfile,
+) -> Option<String> {
+    let map = resolve_bitfield_columns(table, reg_profile)?;
+    if table.rows.is_empty() {
         return None;
     }
     let mut parts = Vec::new();
     for row in &table.rows {
-        if row.len() >= 4 {
-            let bits = row[0].trim();
-            let field = row[1].trim();
-            let access = row[2].trim();
-            let reset = row[3].trim();
+        if row.len() >= map.min_cols {
+            let bits = row.get(map.bits_col).map(|s| s.trim()).unwrap_or("");
+            let field = row.get(map.field_col).map(|s| s.trim()).unwrap_or("");
+            let access = map
+                .access_col
+                .and_then(|c| row.get(c))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            let reset = map
+                .reset_col
+                .and_then(|c| row.get(c))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
             if !bits.is_empty() && !field.is_empty() {
                 parts.push(format!("`[{}] {} ({}, {})`", bits, field, access, reset));
             }
@@ -382,20 +763,62 @@ pub fn extract_bitfields_from_table(
     section_file: &str,
     line_number: usize,
 ) -> Vec<RegisterBitfield> {
-    if !is_field_description_table(table) {
+    extract_bitfields_from_table_with_profile(
+        table,
+        peripheral,
+        register_name,
+        offset,
+        reg_reset,
+        section_file,
+        line_number,
+        &RegisterProfile::default(),
+    )
+}
+
+/// Profile-aware extractor for `RegisterBitfield` entries from a `Field Descriptions` table.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_bitfields_from_table_with_profile(
+    table: &ExtractedTable,
+    peripheral: &str,
+    register_name: &str,
+    offset: &str,
+    reg_reset: &str,
+    section_file: &str,
+    line_number: usize,
+    reg_profile: &RegisterProfile,
+) -> Vec<RegisterBitfield> {
+    let Some(map) = resolve_bitfield_columns(table, reg_profile) else {
         return Vec::new();
-    }
+    };
     let mut out = Vec::new();
     for (idx, row) in table.rows.iter().enumerate() {
-        if row.len() < 4 {
+        if row.len() < map.min_cols {
             continue;
         }
-        let bits = row[0].trim().to_string();
-        let field_name = row[1].trim().to_string();
-        let access = row[2].trim().to_string();
-        let field_reset = row[3].trim().to_string();
+        let bits = row
+            .get(map.bits_col)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let field_name = row
+            .get(map.field_col)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let access = map
+            .access_col
+            .and_then(|c| row.get(c))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-")
+            .to_string();
+        let field_reset = map
+            .reset_col
+            .and_then(|c| row.get(c))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-")
+            .to_string();
         let description = row
-            .get(4)
+            .get(map.desc_col)
             .map(|d| {
                 d.replace("<br>", "; ")
                     .split_whitespace()
@@ -446,7 +869,7 @@ pub fn extract_bitfield_from_paragraph(
     static RE_PROSE_BITFIELD: OnceLock<Regex> = OnceLock::new();
     let re = RE_PROSE_BITFIELD.get_or_init(|| {
         Regex::new(
-            r"^Bits?\s+(\d+(?:\s*[:\-]\s*\d+)?(?:\s*,\s*\d+(?:\s*[:\-]\s*\d+)?)*)\s+([A-Za-z0-9_+]+(?:\[[A-Za-z0-9_:\-.\s]+\])*)(?:\s*:\s*|\s+)(.+)$",
+            r"^Bits?\s+(\d+(?:\s*[:\-]\s*\d+)?(?:\s*,\s*\d+(?:\s*[:\-]\s*\d+)?)*)\s+([A-Za-z0-9_+]+(?:\[[A-Za-z0-9_:\-.\s,+*]+\]|\{[A-Za-z0-9_:\-.\s,+*]+\})*)(?:\s*:\s*|\s+)(.+)$",
         )
         .expect("valid regex")
     });
@@ -537,6 +960,7 @@ pub fn infer_peripheral_from_registers_heading(section_title: &str) -> Option<St
         "GENERAL",
         "INTERRUPT",
         "OPTION",
+        "MMC",
     ];
 
     for caps in re.captures_iter(section_title.trim()) {
@@ -928,5 +1352,118 @@ mod tests {
         );
         assert_eq!(infer_peripheral_name("16.3.20 DMA burst mode"), "SYS");
         assert_eq!(infer_peripheral_name("17.3.3 UIF bit remapping"), "SYS");
+    }
+
+    #[test]
+    fn test_three_column_and_reordered_bitfield_tables() {
+        let tb_3col = ExtractedTable {
+            id: "table-3-1".to_string(),
+            caption: Some("Table 3-1. CTRL Register Bits".to_string()),
+            page_start: 10,
+            page_end: 10,
+            bbox: BBox::new(0.0, 0.0, 400.0, 100.0),
+            headers: vec![
+                "Bits".to_string(),
+                "Field".to_string(),
+                "Description".to_string(),
+            ],
+            rows: vec![vec![
+                "31:0".to_string(),
+                "ENABLE".to_string(),
+                "Enable peripheral block".to_string(),
+            ]],
+            section_file: "sections/03-ctrl.md".to_string(),
+            line_number: 20,
+        };
+        assert!(is_field_description_table(&tb_3col));
+        let bfs_3col = extract_bitfields_from_table(
+            &tb_3col,
+            "TWIM",
+            "ENABLE",
+            "0x500",
+            "0x0",
+            "sections/03-ctrl.md",
+            20,
+        );
+        assert_eq!(bfs_3col.len(), 1);
+        assert_eq!(bfs_3col[0].bits, "31:0");
+        assert_eq!(bfs_3col[0].field_name, "ENABLE");
+        assert_eq!(bfs_3col[0].access, "-");
+        assert_eq!(bfs_3col[0].field_reset, "-");
+
+        let tb_reordered = ExtractedTable {
+            id: "table-3-2".to_string(),
+            caption: Some("Table 3-2. STATUS Fields".to_string()),
+            page_start: 11,
+            page_end: 11,
+            bbox: BBox::new(0.0, 0.0, 400.0, 100.0),
+            headers: vec![
+                "Field".to_string(),
+                "Bits".to_string(),
+                "Access".to_string(),
+                "Reset".to_string(),
+                "Description".to_string(),
+            ],
+            rows: vec![vec![
+                "BUSY".to_string(),
+                "0".to_string(),
+                "RO".to_string(),
+                "0".to_string(),
+                "Transaction busy flag".to_string(),
+            ]],
+            section_file: "sections/03-ctrl.md".to_string(),
+            line_number: 40,
+        };
+        assert!(is_field_description_table(&tb_reordered));
+        let bfs_reordered = extract_bitfields_from_table(
+            &tb_reordered,
+            "TWIM",
+            "STATUS",
+            "0x504",
+            "0x0",
+            "sections/03-ctrl.md",
+            40,
+        );
+        assert_eq!(bfs_reordered.len(), 1);
+        assert_eq!(bfs_reordered[0].bits, "0");
+        assert_eq!(bfs_reordered[0].field_name, "BUSY");
+        assert_eq!(bfs_reordered[0].access, "RO");
+    }
+
+    #[test]
+    fn test_64bit_and_ascending_bitbox_suppression() {
+        let mut spans = vec![
+            TextSpan {
+                text: "63 62 61 60 59 58 57 56 55 54 53 52 51 50 49 48".to_string(),
+                bbox: BBox::new(50.0, 100.0, 500.0, 110.0),
+                font_size: 8.5,
+                is_bold: false,
+                is_mono: false,
+                consumed: false,
+                is_vertical: false,
+            },
+            TextSpan {
+                text: "MSTATUS_SD".to_string(),
+                bbox: BBox::new(60.0, 114.0, 180.0, 124.0),
+                font_size: 8.5,
+                is_bold: false,
+                is_mono: false,
+                consumed: false,
+                is_vertical: false,
+            },
+            TextSpan {
+                text: "WARL".to_string(),
+                bbox: BBox::new(60.0, 128.0, 120.0, 138.0),
+                font_size: 8.5,
+                is_bold: false,
+                is_mono: false,
+                consumed: false,
+                is_vertical: false,
+            },
+        ];
+        let lines = crate::cleaner::assemble_text_lines(&spans, 2.5);
+        let removed = suppress_visual_register_bitboxes(&mut spans, &lines, &[]);
+        assert_eq!(removed, 1);
+        assert!(spans.iter().all(|s| s.consumed));
     }
 }

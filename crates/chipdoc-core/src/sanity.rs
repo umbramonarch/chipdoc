@@ -25,14 +25,20 @@ pub fn compute_sanity_report(indexes: &BundleIndexes, inputs: SanityInputs) -> S
 
     for sec in &indexes.sections {
         total_chars += sec.markdown.len();
-        replacement_char_count += sec.markdown.chars().filter(|&c| c == '\u{FFFD}').count();
+        replacement_char_count += sec
+            .markdown
+            .chars()
+            .filter(|&c| c == '\u{FFFD}' || ('\u{E000}'..='\u{F8FF}').contains(&c))
+            .count();
         heading_count += sec.markdown.lines().filter(|l| l.starts_with('#')).count();
 
         let md_lower = sec.markdown.to_ascii_lowercase();
-        if md_lower.contains("<sup")
-            || md_lower.contains("</sup")
-            || md_lower.contains("<sub")
-            || md_lower.contains("</sub")
+        if md_lower.contains("<sup>")
+            || md_lower.contains("</sup>")
+            || md_lower.contains("<sub>")
+            || md_lower.contains("</sub>")
+            || md_lower.contains("<sup ")
+            || md_lower.contains("<sub ")
         {
             has_raw_sub_sup_html = true;
         }
@@ -99,5 +105,9 @@ pub fn compute_sanity_report(indexes: &BundleIndexes, inputs: SanityInputs) -> S
         estimated_tokens,
         sanity_score: score.clamp(0, 100) as u8,
         warnings,
+        calibration_status: crate::profile::CalibrationStatus::default(),
+        vendor_signature: String::new(),
+        profile_source: None,
+        calibration_reasons: Vec::new(),
     }
 }

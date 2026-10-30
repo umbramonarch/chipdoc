@@ -1,6 +1,6 @@
 use crate::error::{ChipdocError, Result};
 use crate::model::{BBox, DocMetadata, SanityReport};
-use crate::pdf_loader::{parse_page_range_expr, render_single_figure_crop};
+use crate::pdf_loader::{bind_pdfium, parse_page_range_expr, render_single_figure_crop_from_doc};
 use memchr::memmem;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
@@ -386,9 +386,69 @@ fn collect_pdfs_bounded(dir: &Path, depth: usize, max_depth: usize, out: &mut Ve
     }
 }
 
-/// Queries registers and bitfields across one or more bundles with hardware hex/symbol normalization.
+fn bundle_display_name(bundle_dir: &Path) -> String {
+    bundle_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bundle")
+        .to_string()
+}
+
+fn append_md_preview(
+    out: &mut String,
+    file_path: &str,
+    all_lines: &[&str],
+    start_idx: usize,
+    max_lines: usize,
+) {
+    if max_lines == 0 {
+        return;
+    }
+    out.push_str("---\n");
+    for l in all_lines.iter().skip(start_idx).take(max_lines) {
+        out.push_str(l);
+        out.push('\n');
+    }
+    if all_lines.len() > start_idx + max_lines {
+        out.push_str(&format!(
+            "\n... (+{} more lines in `{file_path}`; pass `--max-lines` or Read with offset={})\n",
+            all_lines.len() - (start_idx + max_lines),
+            start_idx + max_lines + 1
+        ));
+    }
+}
+
+fn split_batch_queries(raw: &str) -> Vec<&str> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Queries registers and bitfields across one or more bundles with hardware hex/symbol normalization,
+/// comma-separated batch queries (`"A, B, C"`), and hardware concept alias expansion (`aliases.tsv`).
 #[allow(clippy::too_many_lines)]
 pub fn query_registers_formatted(
+    bundles: &[PathBuf],
+    raw_query: &str,
+    limit: usize,
+    compact: bool,
+) -> Result<String> {
+    let parts = split_batch_queries(raw_query);
+    if parts.len() > 1 {
+        let mut combined = String::new();
+        for part in parts {
+            combined.push_str(&query_single_register_formatted(
+                bundles, part, limit, compact,
+            )?);
+        }
+        return Ok(combined);
+    }
+    query_single_register_formatted(bundles, raw_query, limit, compact)
+}
+
+#[allow(clippy::too_many_lines)]
+fn query_single_register_formatted(
     bundles: &[PathBuf],
     raw_query: &str,
     limit: usize,
@@ -397,6 +457,11 @@ pub fn query_registers_formatted(
     let q = NormalizedHwQuery::parse(raw_query);
     let sym_upper = q.symbol.to_ascii_uppercase();
     let raw_upper = q.raw.to_ascii_uppercase();
+    let alias_targets: Vec<String> = crate::profile::expand_query_with_aliases(bundles, raw_query)
+        .into_iter()
+        .skip(1)
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
 
     #[derive(Clone)]
     struct RegCard {
@@ -416,16 +481,11 @@ pub fn query_registers_formatted(
     let per_bundle: Vec<Vec<RegCard>> = bundles
         .par_iter()
         .map(|bundle_dir| {
-            let reg_tsv = bundle_dir.join("index").join("registers.tsv");
-            let Ok(content) = fs::read_to_string(&reg_tsv) else {
+            let Ok(content) = fs::read_to_string(bundle_dir.join("index").join("registers.tsv"))
+            else {
                 return Vec::new();
             };
-            let bundle_name = bundle_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("bundle")
-                .to_string();
-
+            let bundle_name = bundle_display_name(bundle_dir);
             let mut cards: Vec<RegCard> = Vec::new();
 
             for line in content.lines().skip(1) {
@@ -433,18 +493,18 @@ pub fn query_registers_formatted(
                 if cols.len() < 11 {
                     continue;
                 }
-                let periph = cols[0];
-                let reg = cols[1];
-                let offset = cols[2];
-                let reset = cols[3];
-                let bits = cols[4];
-                let field = cols[5];
-                let access = cols[6];
-                let f_reset = cols[7];
-                let desc = cols[8];
-                let loc = cols[9];
-                let page_str = cols[10];
+                let (periph, reg, offset, reset) = (cols[0], cols[1], cols[2], cols[3]);
+                let (bits, field, access, f_reset, desc) =
+                    (cols[4], cols[5], cols[6], cols[7], cols[8]);
+                let (loc, page_str) = (cols[9], cols[10]);
                 let page_num = page_str.parse::<usize>().unwrap_or(0);
+                let field_tuple = (
+                    bits.to_string(),
+                    field.to_string(),
+                    access.to_string(),
+                    f_reset.to_string(),
+                    desc.to_string(),
+                );
 
                 let append_to_last = cards.last().is_some_and(|last| {
                     last.peripheral == periph
@@ -462,18 +522,12 @@ pub fn query_registers_formatted(
                             card.page = format!("{}-{}", card.start_page, card.end_page);
                         }
                     }
-                    let dup_field = card
+                    if !card
                         .fields
                         .iter()
-                        .any(|(b, f, _, _, _)| b == bits && f == field);
-                    if !dup_field {
-                        card.fields.push((
-                            bits.to_string(),
-                            field.to_string(),
-                            access.to_string(),
-                            f_reset.to_string(),
-                            desc.to_string(),
-                        ));
+                        .any(|(b, f, _, _, _)| b == bits && f == field)
+                    {
+                        card.fields.push(field_tuple);
                     }
                 } else {
                     cards.push(RegCard {
@@ -486,13 +540,7 @@ pub fn query_registers_formatted(
                         start_page: page_num,
                         end_page: page_num,
                         page: page_str.to_string(),
-                        fields: vec![(
-                            bits.to_string(),
-                            field.to_string(),
-                            access.to_string(),
-                            f_reset.to_string(),
-                            desc.to_string(),
-                        )],
+                        fields: vec![field_tuple],
                         match_score: 0,
                     });
                 }
@@ -560,8 +608,16 @@ pub fn query_registers_formatted(
                                 || hw_tokens_compatible(fb, &q.symbol).is_some()))
                 });
 
-                let periph_match = q.peripheral_hint.is_none()
-                    && hw_tokens_compatible(&card.peripheral, &q.raw).is_some();
+                let alias_match = alias_targets.iter().any(|at| {
+                    periph_u == *at
+                        || reg_u == *at
+                        || short_reg_u == *at
+                        || hw_tokens_compatible(&card.peripheral, at).is_some()
+                        || hw_tokens_compatible(&card.register, at).is_some()
+                });
+                let periph_match = alias_match
+                    || (q.peripheral_hint.is_none()
+                        && hw_tokens_compatible(&card.peripheral, &q.raw).is_some());
 
                 let substring_match = (periph_filter_ok
                     && (reg_u.contains(&sym_upper)
@@ -613,14 +669,14 @@ pub fn query_registers_formatted(
             .map(|v| format!(" (0x{v:X})"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "[{bundle}] {periph}.{reg} | Offset: {off}{hex_norm} | Reset: {rst} | p. {page} ({loc})\n",
-            bundle = card.bundle_name,
-            periph = card.peripheral,
-            reg = card.register,
-            off = card.offset,
-            rst = card.reset,
-            page = card.page,
-            loc = card.location,
+            "[{}] {}.{} | Offset: {}{hex_norm} | Reset: {} | p. {} ({})\n",
+            card.bundle_name,
+            card.peripheral,
+            card.register,
+            card.offset,
+            card.reset,
+            card.page,
+            card.location,
         ));
         for (bits, fname, acc, frst, desc) in &card.fields {
             let short_desc = if compact && desc.len() > 120 {
@@ -708,62 +764,64 @@ pub fn query_tables_formatted(
     max_rows: usize,
     limit: usize,
 ) -> Result<String> {
+    query_tables_formatted_with_filter(bundles, query, show_markdown, max_rows, limit, None)
+}
+
+/// Queries tables across one or more bundles with optional inline row filtering (`--row-filter`)
+/// and hardware concept alias expansion.
+pub fn query_tables_formatted_with_filter(
+    bundles: &[PathBuf],
+    query: &str,
+    show_markdown: bool,
+    max_rows: usize,
+    limit: usize,
+    row_filter: Option<&str>,
+) -> Result<String> {
     let q_lower = query.trim().to_ascii_lowercase();
+    let expanded_queries: Vec<String> = crate::profile::expand_query_with_aliases(bundles, query)
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
 
-    #[derive(Clone)]
-    struct TableHit {
-        bundle_dir: PathBuf,
-        bundle_name: String,
-        table_id: String,
-        caption: String,
-        columns: String,
-        rows_count: String,
-        location: String,
-        pages: String,
-        score: u8,
-    }
-
-    let hits_per_bundle: Vec<Vec<TableHit>> = bundles
+    let hits_per_bundle: Vec<Vec<(u8, PathBuf, String, String)>> = bundles
         .par_iter()
         .map(|bundle_dir| {
-            let tab_tsv = bundle_dir.join("index").join("tables.tsv");
-            let Ok(content) = fs::read_to_string(&tab_tsv) else {
+            let Ok(content) = fs::read_to_string(bundle_dir.join("index").join("tables.tsv"))
+            else {
                 return Vec::new();
             };
-            let bundle_name = bundle_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("bundle")
-                .to_string();
-
+            let bundle_name = bundle_display_name(bundle_dir);
             let mut hits = Vec::new();
             for line in content.lines().skip(1) {
-                if !line.to_ascii_lowercase().contains(&q_lower) {
+                let line_low = line.to_ascii_lowercase();
+                let Some(matched_q) = expanded_queries
+                    .iter()
+                    .find(|cand_q| line_low.contains(cand_q.as_str()))
+                else {
                     continue;
-                }
+                };
                 let cols: Vec<&str> = line.split('\t').collect();
                 if cols.len() < 6 {
                     continue;
                 }
-                let score = score_caption_or_id_hit(cols[0], cols[1], &q_lower);
-                hits.push(TableHit {
-                    bundle_dir: bundle_dir.clone(),
-                    bundle_name: bundle_name.clone(),
-                    table_id: cols[0].to_string(),
-                    caption: cols[1].to_string(),
-                    columns: cols[2].to_string(),
-                    rows_count: cols[3].to_string(),
-                    location: cols[4].to_string(),
-                    pages: cols[5].to_string(),
+                let mut score = score_caption_or_id_hit(cols[0], cols[1], matched_q);
+                if matched_q != &q_lower {
+                    score = score.min(2);
+                }
+                hits.push((
                     score,
-                });
+                    bundle_dir.clone(),
+                    bundle_name.clone(),
+                    line.to_string(),
+                ));
             }
             hits
         })
         .collect();
 
-    let mut all_hits: Vec<TableHit> = hits_per_bundle.into_iter().flatten().collect();
-    all_hits.sort_by_key(|a| std::cmp::Reverse(a.score));
+    let mut all_hits: Vec<(u8, PathBuf, String, String)> =
+        hits_per_bundle.into_iter().flatten().collect();
+    all_hits.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     if all_hits.is_empty() {
         return Ok(format!(
@@ -772,24 +830,19 @@ pub fn query_tables_formatted(
     }
 
     let total = all_hits.len();
-    let should_show_md = show_markdown || total <= 2;
+    let should_show_md = show_markdown || row_filter.is_some() || total <= 2;
     let mut out = String::new();
 
-    for (idx, hit) in all_hits.into_iter().take(limit).enumerate() {
+    for (idx, (_, bdir, bname, raw_line)) in all_hits.into_iter().take(limit).enumerate() {
+        let c: Vec<&str> = raw_line.split('\t').collect();
         out.push_str(&format!(
-            "[{bundle}] {id} | {cap} | {rows} rows | pp. {pages} ({loc})\n  Columns: {cols}\n",
-            bundle = hit.bundle_name,
-            id = hit.table_id,
-            cap = hit.caption,
-            rows = hit.rows_count,
-            pages = hit.pages,
-            loc = hit.location,
-            cols = hit.columns,
+            "[{bname}] {} | {} | {} rows | pp. {} ({})\n  Columns: {}\n",
+            c[0], c[1], c[3], c[5], c[4], c[2]
         ));
 
         if should_show_md && idx < 5 {
             if let Some(md_table) =
-                extract_markdown_table_at_location(&hit.bundle_dir, &hit.location, max_rows)
+                extract_markdown_table_at_location(&bdir, c[4], max_rows, row_filter)
             {
                 out.push('\n');
                 for l in md_table {
@@ -816,15 +869,24 @@ fn extract_markdown_table_at_location(
     bundle_dir: &Path,
     location: &str,
     max_rows: usize,
+    row_filter: Option<&str>,
 ) -> Option<Vec<String>> {
     let (rel_file, line_str) = location.rsplit_once(':')?;
     let start_line: usize = line_str.parse().ok()?;
     let full_path = bundle_dir.join(rel_file);
     let content = fs::read_to_string(full_path).ok()?;
 
+    let filter_re =
+        row_filter.and_then(|pat| RegexBuilder::new(pat).case_insensitive(true).build().ok());
+    let filter_lit = row_filter.map(|s| s.to_ascii_lowercase());
+
     let mut out = Vec::new();
-    let mut data_rows = 0usize;
+    let mut pipe_row_idx = 0usize;
+    let mut total_body_rows = 0usize;
+    let mut matched_body_rows = 0usize;
+    let mut truncated = false;
     let mut seen_pipe_row = false;
+
     for line in content.lines().skip(start_line.saturating_sub(1)) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -836,19 +898,46 @@ fn extract_markdown_table_at_location(
         if seen_pipe_row && !trimmed.starts_with('|') {
             break;
         }
-        out.push(line.to_string());
-        if trimmed.starts_with('|') {
-            seen_pipe_row = true;
-            if !trimmed.contains("---") {
-                data_rows += 1;
-                if data_rows > max_rows + 1 {
-                    out.push(format!(
-                        "| ... (truncated at {max_rows} rows; read `{location}` for full table) |"
-                    ));
-                    break;
-                }
+        if !trimmed.starts_with('|') {
+            out.push(line.to_string());
+            continue;
+        }
+
+        seen_pipe_row = true;
+        pipe_row_idx += 1;
+        // Row 1 is the header row (`| Col1 | Col2 |`), Row 2 is the separator row (`| --- | --- |`)
+        if pipe_row_idx <= 2 || trimmed.contains("---") {
+            out.push(line.to_string());
+            continue;
+        }
+
+        total_body_rows += 1;
+        let row_matches = if let Some(ref re) = filter_re {
+            re.is_match(line)
+        } else if let Some(ref lit) = filter_lit {
+            line.to_ascii_lowercase().contains(lit)
+        } else {
+            true
+        };
+
+        if row_matches {
+            matched_body_rows += 1;
+            if matched_body_rows <= max_rows {
+                out.push(line.to_string());
+            } else {
+                truncated = true;
             }
         }
+    }
+
+    if let Some(pat) = row_filter {
+        out.push(format!(
+            "| ... (Showing {matched_body_rows} of {total_body_rows} rows matching '{pat}') |"
+        ));
+    } else if truncated {
+        out.push(format!(
+            "| ... (truncated at {max_rows} rows; read `{location}` for full table) |"
+        ));
     }
     Some(out)
 }
@@ -880,33 +969,26 @@ pub fn query_sections_formatted(
     max_lines: usize,
 ) -> Result<String> {
     let q_lower = query.trim().to_ascii_lowercase();
+    let alias_queries: Vec<String> = crate::profile::expand_query_with_aliases(bundles, query)
+        .into_iter()
+        .skip(1)
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
     let mut out = String::new();
     let mut matches = Vec::new();
 
     for bundle_dir in bundles {
-        let sec_tsv = bundle_dir.join("index").join("sections.tsv");
-        let Ok(content) = fs::read_to_string(&sec_tsv) else {
+        let Ok(content) = fs::read_to_string(bundle_dir.join("index").join("sections.tsv")) else {
             continue;
         };
-        let bundle_name = bundle_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("bundle")
-            .to_string();
+        let bundle_name = bundle_display_name(bundle_dir);
 
         for line in content.lines().skip(1) {
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() < 8 {
                 continue;
             }
-            let sec_id = cols[0];
-            let title = cols[1];
-            let file_path = cols[2];
-            let lines_cnt = cols[3];
-            let pages = cols[4];
-            let tables = cols[5];
-            let regs = cols[6];
-
+            let (sec_id, title, file_path) = (cols[0], cols[1], cols[2]);
             let title_lower = title.to_ascii_lowercase();
             let fpath_lower = file_path.to_ascii_lowercase();
 
@@ -922,7 +1004,13 @@ pub fn query_sections_formatted(
                 || contains_word_bounded(&fpath_lower, &q_lower)
             {
                 2
-            } else if title_lower.contains(&q_lower) || fpath_lower.contains(&q_lower) {
+            } else if title_lower.contains(&q_lower)
+                || fpath_lower.contains(&q_lower)
+                || alias_queries.iter().any(|aq| {
+                    contains_word_bounded(&title_lower, aq)
+                        || contains_word_bounded(&fpath_lower, aq)
+                })
+            {
                 1
             } else {
                 0
@@ -933,13 +1021,7 @@ pub fn query_sections_formatted(
                     score,
                     bundle_dir.clone(),
                     bundle_name.clone(),
-                    sec_id.to_string(),
-                    title.to_string(),
-                    file_path.to_string(),
-                    lines_cnt.to_string(),
-                    pages.to_string(),
-                    tables.to_string(),
-                    regs.to_string(),
+                    line.to_string(),
                 ));
             }
         }
@@ -956,13 +1038,9 @@ pub fn query_sections_formatted(
         if let Some(caps) = re_dotted.captures(&q_lower) {
             let dotted_num = caps.get(1).expect("group 1").as_str();
             for bundle_dir in bundles {
-                let bundle_name = bundle_dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("bundle")
-                    .to_string();
-                let sec_tsv = bundle_dir.join("index").join("sections.tsv");
-                let Ok(content) = fs::read_to_string(&sec_tsv) else {
+                let bundle_name = bundle_display_name(bundle_dir);
+                let Ok(content) = fs::read_to_string(bundle_dir.join("index").join("sections.tsv"))
+                else {
                     continue;
                 };
                 for line in content.lines().skip(1) {
@@ -970,13 +1048,8 @@ pub fn query_sections_formatted(
                     if cols.len() < 8 {
                         continue;
                     }
-                    let sec_id = cols[0];
-                    let title = cols[1];
-                    let file_path = cols[2];
-                    let lines_cnt = cols[3];
-                    let pages = cols[4];
-                    let tables = cols[5];
-                    let regs = cols[6];
+                    let (sec_id, title, file_path) = (cols[0], cols[1], cols[2]);
+                    let (lines_cnt, pages, tables, regs) = (cols[3], cols[4], cols[5], cols[6]);
 
                     let Ok(md) = fs::read_to_string(bundle_dir.join(file_path)) else {
                         continue;
@@ -984,18 +1057,17 @@ pub fn query_sections_formatted(
                     let all_lines: Vec<&str> = md.lines().collect();
                     let found_idx = all_lines.iter().position(|l| {
                         let trimmed = l.trim_start();
-                        if !trimmed.starts_with("##") {
-                            return false;
-                        }
-                        let after_hashes = trimmed.trim_start_matches('#').trim_start();
-                        let after_lower = after_hashes.to_ascii_lowercase();
-                        if let Some(rest) = after_lower.strip_prefix(dotted_num) {
-                            rest.chars()
-                                .next()
-                                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '.')
-                        } else {
-                            false
-                        }
+                        trimmed.starts_with("##")
+                            && trimmed
+                                .trim_start_matches('#')
+                                .trim_start()
+                                .to_ascii_lowercase()
+                                .strip_prefix(dotted_num)
+                                .is_some_and(|rest| {
+                                    rest.chars()
+                                        .next()
+                                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '.')
+                                })
                     });
 
                     if let Some(start_idx) = found_idx {
@@ -1003,20 +1075,7 @@ pub fn query_sections_formatted(
                             "[{bundle_name}] Section {sec_id}: {title} | pp. {pages} | {lines_cnt} lines, {tables} tables, {regs} regs | `{file_path}:{}`\n",
                             start_idx + 1
                         ));
-                        if max_lines > 0 {
-                            out.push_str("---\n");
-                            for l in all_lines.iter().skip(start_idx).take(max_lines) {
-                                out.push_str(l);
-                                out.push('\n');
-                            }
-                            if all_lines.len() > start_idx + max_lines {
-                                out.push_str(&format!(
-                                    "\n... (+{} more lines in `{file_path}`; pass `--max-lines` or Read with offset={})\n",
-                                    all_lines.len() - (start_idx + max_lines),
-                                    start_idx + max_lines + 1
-                                ));
-                            }
-                        }
+                        append_md_preview(&mut out, file_path, &all_lines, start_idx, max_lines);
                         return Ok(out);
                     }
                 }
@@ -1028,9 +1087,10 @@ pub fn query_sections_formatted(
         ));
     }
 
-    for (idx, (score, bdir, bname, sid, title, fpath, lcnt, pages, tabs, regs)) in
-        matches.iter().enumerate()
-    {
+    for (idx, (score, bdir, bname, raw_line)) in matches.iter().enumerate() {
+        let c: Vec<&str> = raw_line.split('\t').collect();
+        let (sid, title, fpath, lcnt, pages, tabs, regs) =
+            (c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
         out.push_str(&format!(
             "[{bname}] Section {sid}: {title} | pp. {pages} | {lcnt} lines, {tabs} tables, {regs} regs | `{fpath}`\n"
         ));
@@ -1038,19 +1098,8 @@ pub fn query_sections_formatted(
         // If 1 or 2 sections matched (or top match is an exact chapter/ID hit) and max_lines > 0, print the section content preview
         if (matches.len() <= 2 || *score >= 3) && max_lines > 0 && idx == 0 {
             if let Ok(md) = fs::read_to_string(bdir.join(fpath)) {
-                let total_lines = md.lines().count();
-                out.push_str("---\n");
-                for line in md.lines().take(max_lines) {
-                    out.push_str(line);
-                    out.push('\n');
-                }
-                if total_lines > max_lines {
-                    out.push_str(&format!(
-                        "\n... (+{} more lines in `{fpath}`; pass `--max-lines` or Read with offset={})\n",
-                        total_lines - max_lines,
-                        max_lines + 1
-                    ));
-                }
+                let all_lines: Vec<&str> = md.lines().collect();
+                append_md_preview(&mut out, fpath, &all_lines, 0, max_lines);
             }
         }
     }
@@ -1065,6 +1114,61 @@ pub fn query_pages_formatted(
     max_lines: usize,
 ) -> Result<String> {
     let target_pages = parse_page_range_expr(page_expr)?;
+
+    // Fast exact lookup via `index/pages.tsv` when present
+    if let Ok(pages_content) = fs::read_to_string(bundle_dir.join("index").join("pages.tsv")) {
+        let ranges: Vec<(usize, String, usize, usize)> = pages_content
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let c: Vec<&str> = line.split('\t').collect();
+                (c.len() >= 4).then(|| {
+                    Some((
+                        c[0].parse().ok()?,
+                        c[1].to_string(),
+                        c[2].parse().ok()?,
+                        c[3].parse().ok()?,
+                    ))
+                })?
+            })
+            .filter(|(p, _, _, _)| target_pages.contains(p))
+            .collect();
+        if !ranges.is_empty() {
+            let mut out = String::new();
+            let mut printed_lines = 0usize;
+            for (page_num, rel_path, start_line, end_line) in ranges {
+                let Ok(md) = fs::read_to_string(bundle_dir.join(&rel_path)) else {
+                    continue;
+                };
+                let all_lines: Vec<&str> = md.lines().collect();
+                out.push_str(&format!(
+                    "=== `{rel_path}` (page {page_num}, lines {start_line}-{end_line}) ===\n"
+                ));
+                for (idx, line) in all_lines
+                    .iter()
+                    .enumerate()
+                    .take(end_line.min(all_lines.len()))
+                    .skip(start_line.saturating_sub(1))
+                    .filter(|(_, l)| !l.starts_with("<!-- page:"))
+                {
+                    out.push_str(&format!("{:>4}: {}\n", idx + 1, line));
+                    printed_lines += 1;
+                    if printed_lines >= max_lines {
+                        out.push_str(&format!(
+                            "... (truncated at {max_lines} lines; pass `--max-lines` or inspect `{rel_path}:{}`)\n",
+                            idx + 2
+                        ));
+                        return Ok(out);
+                    }
+                }
+                out.push('\n');
+            }
+            if printed_lines > 0 {
+                return Ok(out);
+            }
+        }
+    }
+
     let sec_tsv = bundle_dir.join("index").join("sections.tsv");
     let content = fs::read_to_string(&sec_tsv).map_err(|source| ChipdocError::Io {
         path: sec_tsv,
@@ -1078,12 +1182,15 @@ pub fn query_pages_formatted(
             continue;
         }
         let file_path = cols[2];
-        let pages_str = cols[4];
-        if let Some((s, e)) = pages_str.split_once('-') {
-            if let (Ok(sp), Ok(ep)) = (s.parse::<usize>(), e.parse::<usize>()) {
-                if target_pages.iter().any(|&p| p >= sp && p <= ep) {
-                    matching_files.push((file_path.to_string(), sp, ep));
-                }
+        let pages_str = cols[4].trim();
+        let page_bounds = if let Some((s, e)) = pages_str.split_once('-') {
+            s.parse::<usize>().ok().zip(e.parse::<usize>().ok())
+        } else {
+            pages_str.parse::<usize>().ok().map(|p| (p, p))
+        };
+        if let Some((sp, ep)) = page_bounds {
+            if target_pages.iter().any(|&p| p >= sp && p <= ep) {
+                matching_files.push((file_path.to_string(), sp, ep));
             }
         }
     }
@@ -1094,7 +1201,8 @@ pub fn query_pages_formatted(
         ));
     }
 
-    let re_page_marker = Regex::new(r"\(p\.\s*(\d+)\)").expect("valid regex");
+    let re_page_marker =
+        Regex::new(r"(?:<!--\s*page:\s*(\d+)\s*-->|\(p\.\s*(\d+)\))").expect("valid regex");
     let mut out = String::new();
     let mut printed_lines = 0usize;
 
@@ -1105,17 +1213,19 @@ pub fn query_pages_formatted(
         };
 
         out.push_str(&format!("=== `{rel_path}` (shard pp. {sp}-{ep}) ===\n"));
-        // Track current page as we walk headings/captions with `(p. N)`; if a shard only covers 1-2 pages, include all
         let mut current_page_in_target =
             (ep.saturating_sub(sp)) <= 1 && target_pages.iter().any(|&p| p >= sp && p <= ep);
 
         for (line_idx, line) in md.lines().enumerate() {
             if let Some(caps) = re_page_marker.captures(line) {
-                if let Some(m) = caps.get(1) {
+                if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
                     if let Ok(pnum) = m.as_str().parse::<usize>() {
                         current_page_in_target = target_pages.contains(&pnum);
                     }
                 }
+            }
+            if line.starts_with("<!-- page:") {
+                continue;
             }
             if current_page_in_target {
                 out.push_str(&format!("{:>4}: {}\n", line_idx + 1, line));
@@ -1141,22 +1251,46 @@ pub fn query_pages_formatted(
     Ok(out)
 }
 
-/// Queries the Hardware Cross-Reference Graph (`index/xref.tsv`) across bundles.
+/// Queries the Hardware Cross-Reference Graph (`index/xref.tsv`) across bundles,
+/// supporting comma-separated multi-symbol queries (`"PA0, PA1"`) and alias expansion.
 pub fn query_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) -> Result<String> {
+    let parts = split_batch_queries(symbol);
+    if parts.len() > 1 {
+        let mut combined = String::new();
+        for part in parts {
+            combined.push_str(&query_single_xref_formatted(bundles, part, limit)?);
+        }
+        return Ok(combined);
+    }
+    query_single_xref_formatted(bundles, symbol, limit)
+}
+
+fn query_single_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) -> Result<String> {
     type XrefRow = (String, String, String, String, String, String);
+    let to_xref_row = |cols: &[&str]| -> XrefRow {
+        (
+            cols[0].to_string(),
+            cols[1].to_string(),
+            cols[2].to_string(),
+            cols[3].to_string(),
+            cols[4].to_string(),
+            cols[5].to_string(),
+        )
+    };
 
     let q = NormalizedHwQuery::parse(symbol);
     let sym_upper = q.symbol.to_ascii_uppercase();
     let raw_upper = q.raw.to_ascii_uppercase();
+    let alias_targets: Vec<String> = crate::profile::expand_query_with_aliases(bundles, symbol)
+        .into_iter()
+        .skip(1)
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
 
     let per_bundle: Vec<(String, Vec<XrefRow>)> = bundles
         .par_iter()
         .map(|bundle_dir| {
-            let bundle_name = bundle_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("bundle")
-                .to_string();
+            let bundle_name = bundle_display_name(bundle_dir);
             let xref_tsv = bundle_dir.join("index").join("xref.tsv");
             let mut scored_hits: Vec<(u8, XrefRow)> = Vec::new();
 
@@ -1169,10 +1303,9 @@ pub fn query_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) -> 
                     if cols.len() < 6 {
                         continue;
                     }
-                    let xsym = cols[0];
-                    let xsym_u = xsym.to_ascii_uppercase();
-                    let xperiph = cols[2];
-                    let xperiph_u = xperiph.to_ascii_uppercase();
+                    let (xsym, xperiph) = (cols[0], cols[2]);
+                    let (xsym_u, xperiph_u) =
+                        (xsym.to_ascii_uppercase(), xperiph.to_ascii_uppercase());
 
                     let periph_hint_ok = q.peripheral_hint.as_ref().is_none_or(|ph| {
                         hw_tokens_compatible(xperiph, ph).is_some()
@@ -1191,27 +1324,19 @@ pub fn query_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) -> 
                             3
                         } else if contains_hw_token_bounded(&xsym_u, &raw_upper)
                             || (periph_hint_ok && contains_hw_token_bounded(&xsym_u, &sym_upper))
+                            || alias_targets.iter().any(|at| {
+                                xsym_u == *at
+                                    || xperiph_u == *at
+                                    || hw_tokens_compatible(xsym, at).is_some()
+                            })
                         {
                             2
                         } else {
                             0
                         };
 
-                    if score > 0 {
-                        let loc_key = (cols[1].to_string(), cols[4].to_string());
-                        if seen_loc.insert(loc_key) {
-                            scored_hits.push((
-                                score,
-                                (
-                                    cols[0].to_string(),
-                                    cols[1].to_string(),
-                                    cols[2].to_string(),
-                                    cols[3].to_string(),
-                                    cols[4].to_string(),
-                                    cols[5].to_string(),
-                                ),
-                            ));
-                        }
+                    if score > 0 && seen_loc.insert((cols[1].to_string(), cols[4].to_string())) {
+                        scored_hits.push((score, to_xref_row(&cols)));
                     }
                 }
                 // Pass 2: also include bounded summary matches whose location was not yet emitted
@@ -1220,22 +1345,10 @@ pub fn query_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) -> 
                     if cols.len() < 6 {
                         continue;
                     }
-                    let xsum = cols[3].to_ascii_uppercase();
-                    if contains_hw_token_bounded(&xsum, &raw_upper) {
-                        let loc_key = (cols[1].to_string(), cols[4].to_string());
-                        if seen_loc.insert(loc_key) {
-                            scored_hits.push((
-                                1,
-                                (
-                                    cols[0].to_string(),
-                                    cols[1].to_string(),
-                                    cols[2].to_string(),
-                                    cols[3].to_string(),
-                                    cols[4].to_string(),
-                                    cols[5].to_string(),
-                                ),
-                            ));
-                        }
+                    if contains_hw_token_bounded(&cols[3].to_ascii_uppercase(), &raw_upper)
+                        && seen_loc.insert((cols[1].to_string(), cols[4].to_string()))
+                    {
+                        scored_hits.push((1, to_xref_row(&cols)));
                     }
                 }
             } else {
@@ -1246,8 +1359,7 @@ pub fn query_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) -> 
                     ("table", "tables.tsv"),
                     ("figure", "figures.tsv"),
                 ] {
-                    let p = bundle_dir.join("index").join(file);
-                    if let Ok(c) = fs::read_to_string(p) {
+                    if let Ok(c) = fs::read_to_string(bundle_dir.join("index").join(file)) {
                         for line in c.lines().skip(1) {
                             if contains_hw_token_bounded(&line.to_ascii_uppercase(), &sym_upper) {
                                 scored_hits.push((
@@ -1255,10 +1367,10 @@ pub fn query_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) -> 
                                     (
                                         q.symbol.clone(),
                                         kind.to_string(),
-                                        "-".to_string(),
+                                        "-".into(),
                                         line.replace('\t', " | "),
-                                        "-".to_string(),
-                                        "-".to_string(),
+                                        "-".into(),
+                                        "-".into(),
                                     ),
                                 ));
                             }
@@ -1319,30 +1431,13 @@ pub fn query_figures_formatted(
 ) -> Result<String> {
     let q_lower = query.trim().to_ascii_lowercase();
 
-    struct FigureHit {
-        bundle_dir: PathBuf,
-        bundle_name: String,
-        fig_id: String,
-        caption: String,
-        img_rel: String,
-        loc: String,
-        page_str: String,
-        bbox_str: String,
-        score: u8,
-    }
-
-    let mut hits: Vec<FigureHit> = Vec::new();
+    let mut hits: Vec<(u8, PathBuf, String, String)> = Vec::new();
 
     for bundle_dir in bundles {
-        let fig_tsv = bundle_dir.join("index").join("figures.tsv");
-        let Ok(content) = fs::read_to_string(&fig_tsv) else {
+        let Ok(content) = fs::read_to_string(bundle_dir.join("index").join("figures.tsv")) else {
             continue;
         };
-        let bundle_name = bundle_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("bundle")
-            .to_string();
+        let bundle_name = bundle_display_name(bundle_dir);
 
         for line in content.lines().skip(1) {
             if !q_lower.is_empty() && !line.to_ascii_lowercase().contains(&q_lower) {
@@ -1353,17 +1448,12 @@ pub fn query_figures_formatted(
                 continue;
             }
             let score = score_caption_or_id_hit(cols[0], cols[1], &q_lower);
-            hits.push(FigureHit {
-                bundle_dir: bundle_dir.clone(),
-                bundle_name: bundle_name.clone(),
-                fig_id: cols[0].to_string(),
-                caption: cols[1].to_string(),
-                img_rel: cols[2].to_string(),
-                loc: cols[3].to_string(),
-                page_str: cols[4].to_string(),
-                bbox_str: cols.get(5).copied().unwrap_or("").to_string(),
+            hits.push((
                 score,
-            });
+                bundle_dir.clone(),
+                bundle_name.clone(),
+                line.to_string(),
+            ));
         }
     }
 
@@ -1371,24 +1461,50 @@ pub fn query_figures_formatted(
         return Ok(format!("No figures matched '{query}'.\n"));
     }
 
-    hits.sort_by_key(|a| std::cmp::Reverse(a.score));
+    hits.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let top_hits: Vec<(u8, PathBuf, String, String)> = hits.into_iter().take(limit).collect();
+    let needs_render = render_pdf.is_some()
+        && top_hits.iter().any(|(_, bdir, _, line)| {
+            let img_rel = line.split('\t').nth(2).unwrap_or("");
+            !img_rel.is_empty() && !bdir.join(img_rel).exists()
+        });
+    let pdfium = if needs_render {
+        Some(bind_pdfium(pdfium_dir)?)
+    } else {
+        None
+    };
+    let open_doc = match (&pdfium, render_pdf) {
+        (Some(p), Some(pdf_path)) => Some((
+            p.load_pdf_from_file(pdf_path, None)
+                .map_err(|e| ChipdocError::Pdfium {
+                    path: pdf_path.display().to_string(),
+                    message: format!("{e:?}"),
+                })?,
+            pdf_path,
+        )),
+        _ => None,
+    };
 
     let mut out = String::new();
-    for hit in hits.into_iter().take(limit) {
-        let img_full = hit.bundle_dir.join(&hit.img_rel);
-        let mut status_tag = if !hit.img_rel.is_empty() && img_full.exists() {
+    for (_, bdir, bname, raw_line) in top_hits {
+        let c: Vec<&str> = raw_line.split('\t').collect();
+        let (fig_id, caption, img_rel, loc, page_str) = (c[0], c[1], c[2], c[3], c[4]);
+        let bbox_str = c.get(5).copied().unwrap_or("");
+        let img_full = bdir.join(img_rel);
+        let mut status_tag = if !img_rel.is_empty() && img_full.exists() {
             "rendered".to_string()
         } else {
             "lazy (not yet rendered)".to_string()
         };
 
-        if let Some(pdf_path) = render_pdf {
-            if !hit.img_rel.is_empty() && !img_full.exists() {
+        if let Some((ref doc, pdf_path)) = open_doc {
+            if !img_rel.is_empty() && !img_full.exists() {
                 if let (Ok(page_num), Some(bbox)) =
-                    (hit.page_str.parse::<usize>(), parse_bbox_csv(&hit.bbox_str))
+                    (page_str.parse::<usize>(), parse_bbox_csv(bbox_str))
                 {
-                    render_single_figure_crop(
-                        pdf_path, pdfium_dir, page_num, bbox, &img_full, dpi,
+                    render_single_figure_crop_from_doc(
+                        doc, pdf_path, page_num, bbox, &img_full, dpi,
                     )?;
                     status_tag = "rendered on-demand".to_string();
                 }
@@ -1396,13 +1512,8 @@ pub fn query_figures_formatted(
         }
 
         out.push_str(&format!(
-            "[{bundle_name}] {fig_id} | {caption} | p. {page_str} ({loc}) | PNG: `{}` [{status_tag}]\n",
+            "[{bname}] {fig_id} | {caption} | p. {page_str} ({loc}) | PNG: `{}` [{status_tag}]\n",
             img_full.display(),
-            bundle_name = hit.bundle_name,
-            fig_id = hit.fig_id,
-            caption = hit.caption,
-            page_str = hit.page_str,
-            loc = hit.loc,
         ));
     }
 
@@ -1444,46 +1555,45 @@ pub fn parallel_bundle_search(
             )
         });
     let simd_finder = is_literal.then(|| memmem::Finder::new(pattern.as_bytes()));
-
     let matches_line = |line: &str| -> bool {
-        if let Some(ref finder) = simd_finder {
-            finder.find(line.as_bytes()).is_some()
-        } else {
-            re.is_match(line)
-        }
+        simd_finder
+            .as_ref()
+            .map_or_else(|| re.is_match(line), |f| f.find(line.as_bytes()).is_some())
     };
 
     let k = kind.trim().to_ascii_lowercase();
-    let search_regs = k == "all" || k.starts_with("reg");
-    let search_tabs = k == "all" || k.starts_with("tab");
-    let search_figs = k == "all" || k.starts_with("fig");
-    let search_xref = k == "all" || k.starts_with("xref");
-    let search_secs = k == "all" || k.starts_with("sec") || k == "md";
-
     let mut out = String::new();
 
     for bundle_dir in bundles {
-        let bundle_name = bundle_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("bundle");
+        let bundle_name = bundle_display_name(bundle_dir);
 
         // 1. TSV index searches
         for (enabled, label, filename) in [
             (
-                search_regs,
+                k == "all" || k.starts_with("reg"),
                 "Registers (`index/registers.tsv`)",
                 "registers.tsv",
             ),
-            (search_tabs, "Tables (`index/tables.tsv`)", "tables.tsv"),
-            (search_figs, "Figures (`index/figures.tsv`)", "figures.tsv"),
-            (search_xref, "Cross-Refs (`index/xref.tsv`)", "xref.tsv"),
+            (
+                k == "all" || k.starts_with("tab"),
+                "Tables (`index/tables.tsv`)",
+                "tables.tsv",
+            ),
+            (
+                k == "all" || k.starts_with("fig"),
+                "Figures (`index/figures.tsv`)",
+                "figures.tsv",
+            ),
+            (
+                k == "all" || k.starts_with("xref"),
+                "Cross-Refs (`index/xref.tsv`)",
+                "xref.tsv",
+            ),
         ] {
             if !enabled {
                 continue;
             }
-            let tsv_path = bundle_dir.join("index").join(filename);
-            let Ok(content) = fs::read_to_string(&tsv_path) else {
+            let Ok(content) = fs::read_to_string(bundle_dir.join("index").join(filename)) else {
                 continue;
             };
             let all_matches: Vec<&str> = content
@@ -1515,7 +1625,7 @@ pub fn parallel_bundle_search(
 
         // 2. Parallel scan of `sections/*.md` using Rayon
         let sections_dir = bundle_dir.join("sections");
-        if search_secs && sections_dir.exists() {
+        if (k == "all" || k.starts_with("sec") || k == "md") && sections_dir.exists() {
             let mut md_paths: Vec<PathBuf> = fs::read_dir(&sections_dir)
                 .into_iter()
                 .flatten()
@@ -1539,11 +1649,7 @@ pub fn parallel_bundle_search(
                         .filter(|(_, line)| matches_line(line))
                         .map(|(idx, line)| (idx + 1, line.to_string()))
                         .collect();
-                    if hits.is_empty() {
-                        None
-                    } else {
-                        Some((rel_name, hits))
-                    }
+                    (!hits.is_empty()).then_some((rel_name, hits))
                 })
                 .collect();
 
@@ -1555,16 +1661,13 @@ pub fn parallel_bundle_search(
                 ));
                 let mut shown = 0usize;
                 for (rel_name, hits) in &file_hits {
-                    for (line_no, line_txt) in hits {
-                        if shown >= limit {
-                            break;
-                        }
-                        let formatted = if compact && line_txt.len() > 160 {
+                    for (line_no, line_txt) in hits.iter().take(limit.saturating_sub(shown)) {
+                        let s = if compact && line_txt.len() > 160 {
                             format!("{}...", &line_txt[..157])
                         } else {
                             line_txt.clone()
                         };
-                        out.push_str(&format!("  sections/{rel_name}:{line_no}: {formatted}\n"));
+                        out.push_str(&format!("  sections/{rel_name}:{line_no}: {s}\n"));
                         shown += 1;
                     }
                 }

@@ -116,16 +116,14 @@ pub fn build_xref_graph(indexes: &BundleIndexes) -> Vec<XrefEntry> {
     static RE_HW_TOKEN: OnceLock<Regex> = OnceLock::new();
     let re_hw = RE_HW_TOKEN.get_or_init(|| {
         Regex::new(
-            r"\b(0x[0-9A-Fa-f]{4}(?:[._][0-9A-Fa-f]{4})?|0x[0-9A-Fa-f]{4,8}|[0-9A-Fa-f]{4,8}h|[A-Z][A-Z0-9_x]{1,22})\b",
+            r"\b(0x[0-9A-Fa-f]{4}(?:[._][0-9A-Fa-f]{4})?|0x[0-9A-Fa-f]{1,8}|[0-9A-Fa-f]{2,8}[hH]|[A-Z][A-Z0-9_x]{1,22})\b",
         )
         .expect("valid regex")
     });
 
     for tb in &indexes.tables {
         // Skip field description tables since they are already indexed in `registers`
-        let is_reg_field_tb = tb.headers.len() >= 4
-            && tb.headers[0].to_ascii_lowercase().contains("bit")
-            && tb.headers[1].to_ascii_lowercase().contains("field");
+        let is_reg_field_tb = crate::registers::is_field_description_table(tb);
         if is_reg_field_tb {
             continue;
         }
@@ -176,11 +174,11 @@ pub fn build_xref_graph(indexes: &BundleIndexes) -> Vec<XrefEntry> {
             .map(|h| skip_pkg_cols && is_package_pin_column_header(h))
             .collect();
 
-        // Extract symbols from up to 16 columns of table rows, skipping pure package-pin coordinate columns
+        // Extract symbols from all columns of table rows, skipping pure package-pin coordinate columns
         for (row_idx, row) in tb.rows.iter().enumerate() {
             let row_line = tb.line_number + 2 + row_idx;
             let row_preview = truncate_summary(&row.join(" | "), 100);
-            for (col_idx, cell) in row.iter().take(16).enumerate() {
+            for (col_idx, cell) in row.iter().enumerate() {
                 if pkg_col_flags.get(col_idx).copied().unwrap_or(false) {
                     continue;
                 }

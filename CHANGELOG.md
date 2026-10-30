@@ -8,6 +8,11 @@ All notable changes to this project are listed here. Versions follow
 
 ### Added
 
+- **Agent-Calibrated Document Intelligence & High-Efficiency Indexing (`profile.rs`, `pdf_loader.rs`, `cleaner.rs`, `tables.rs`, `registers.rs`, `emitter.rs`, `query.rs`, `main.rs`)**:
+  - Declarative `DocProfile` (`output/<stem>/profile.json` and `.chipdoc/profiles/<vendor_sig>.json`), `CalibrationStatus`, `CalibrationProbe`, and cached PDFium IR (`raw_ir.json`) enabling 1-time `<150ms` agent calibration via `chipdoc calibrate` without re-running PDFium.
+  - PDFium improvements: invisible OCR render mode (Mode 3) filtering, numeric font weight (`>= 600`) and fixed-pitch detection, internal PDF link (`page.links()`) TOC recovery when bookmarks are absent, and shaded header rectangle edge synthesis for borderless tables.
+  - Statistical running header/footer margin template eviction, 64-bit (`63..0`) and ascending (`0..31`) bit-box deduplication, RISC-V/Nordic access tokens (`WARL`, `WLRL`, `WPRI`, `W1C`, `W1S`, `RO`, `RW`), 3-column and reordered bitfield table schemas (`Bits | Field | Description`, `Field | Bits | Access | Reset | Description`), and prose-safe callout box preservation in `figures.rs`.
+  - Exact page-to-line index (`index/pages.tsv` + `<!-- page: N -->`), hardware concept alias index (`index/aliases.tsv`) with 1-turn query expansion, comma-separated multi-symbol batch queries (`chipdoc reg "A,B,C"`, `chipdoc xref "PA0,PA1"`), inline table row filtering (`chipdoc table <q> --show --row-filter <PAT>`), and full-width pinout/short-hex cross-referencing.
 - **Observability, Telemetry, Error Tracking & Runtime Feature Flags (`logging.rs`, `telemetry.rs`, `error_tracking.rs`, `features.rs`)**:
   - Structured logger (`Compact`, `Json`, `KeyValue`) with `log::Log` facade integration (`init_global_logger()`) and automatic PII/credential scrubbing (`redact_sensitive`).
   - W3C `traceparent` distributed tracing (`TraceContext`, `TraceSpan`), stage latency histograms and counters (`MetricsRegistry` with Prometheus text and OpenTelemetry JSON export via `CHIPDOC_METRICS_PATH`), and strictly opt-in product analytics (`AnalyticsClient`).

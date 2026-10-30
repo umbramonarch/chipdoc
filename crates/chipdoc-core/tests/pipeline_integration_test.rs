@@ -66,6 +66,7 @@ fn span(text: &str, x0: f32, y0: f32, x1: f32, y1: f32, font_size: f32, is_bold:
         is_bold,
         is_mono: false,
         consumed: false,
+        is_vertical: false,
     }
 }
 
@@ -245,6 +246,7 @@ fn build_synthetic_trm_pages() -> (DocMetadata, Vec<TocEntry>, Vec<RawPageData>)
         ],
         graphic_bboxes: vec![BBox::new(100.0, 150.0, 460.0, 230.0)],
         image_bboxes: Vec::new(),
+        links: Vec::new(),
     };
 
     // Page 2: Running header/footer and Table 1-1 (continued)
@@ -312,6 +314,7 @@ fn build_synthetic_trm_pages() -> (DocMetadata, Vec<TocEntry>, Vec<RawPageData>)
         ],
         graphic_bboxes: Vec::new(),
         image_bboxes: Vec::new(),
+        links: Vec::new(),
     };
 
     // Page 3: Chapter 2 GPIO, Register 2.1.1 DOUT (Offset = 400h), visual 32-bit bit-box to suppress,
@@ -430,6 +433,7 @@ fn build_synthetic_trm_pages() -> (DocMetadata, Vec<TocEntry>, Vec<RawPageData>)
         ],
         graphic_bboxes: Vec::new(),
         image_bboxes: Vec::new(),
+        links: Vec::new(),
     };
 
     (metadata, toc, vec![page1, page2, page3])
@@ -566,6 +570,8 @@ fn test_full_multipage_pipeline_and_bundle_queries() {
     assert!(bundle_dir.join("index").join("registers.tsv").exists());
     assert!(bundle_dir.join("index").join("figures.tsv").exists());
     assert!(bundle_dir.join("index").join("xref.tsv").exists());
+    assert!(bundle_dir.join("index").join("pages.tsv").exists());
+    assert!(bundle_dir.join("index").join("aliases.tsv").exists());
 
     for sec in &indexes.sections {
         let sec_path = bundle_dir.join(&sec.file_rel_path);
@@ -660,7 +666,65 @@ fn test_full_multipage_pipeline_and_bundle_queries() {
         .expect("search regex");
     assert!(search_re.contains("0x400A0000") || search_re.contains("0x20000000"));
 
-    // 7h. Workspace status scan (with an unconverted PDF present alongside converted bundle)
+    // 7h. Multi-symbol batch queries, --row-filter, and <150ms fast re-calibration from cached IR
+    let batch_reg =
+        query_registers_formatted(&resolved, "DOUT, 0x400", 10, true).expect("batch reg");
+    assert!(batch_reg.contains("GPIO.DOUT"));
+
+    let batch_xref = query_xref_formatted(&resolved, "PA27, PA10", 10).expect("batch xref");
+    assert!(batch_xref.contains("PA27"));
+    assert!(batch_xref.contains("PA10"));
+
+    let filtered_tbl = chipdoc_core::query::query_tables_formatted_with_filter(
+        &resolved,
+        "Memory Map",
+        true,
+        25,
+        10,
+        Some("PA27"),
+    )
+    .expect("filtered table");
+    assert!(filtered_tbl.contains("PA27"));
+    assert!(!filtered_tbl.contains("PA10"));
+    assert!(filtered_tbl.contains("Showing 1 of 3 rows matching 'PA27'"));
+
+    // Save raw_ir.json and run calibrate_bundle with a custom alias ("PORT_IO" -> ["GPIO"])
+    let (_, orig_toc, orig_pages) = build_synthetic_trm_pages();
+    chipdoc_core::profile::save_raw_ir(
+        bundle_dir,
+        &chipdoc_core::profile::CachedRawIr {
+            metadata: metadata.clone(),
+            toc: orig_toc,
+            raw_pages: orig_pages,
+        },
+    )
+    .expect("save raw_ir.json");
+    let mut custom_profile = chipdoc_core::profile::DocProfile {
+        vendor_signature: Some("synth_vendor".to_string()),
+        ..Default::default()
+    };
+    custom_profile
+        .aliases
+        .insert("PORT_IO".to_string(), vec!["GPIO".to_string()]);
+    let calibrated = chipdoc_core::calibrate_bundle(bundle_dir, custom_profile, false)
+        .expect("calibrate_bundle");
+    assert_eq!(
+        calibrated.sanity.calibration_status,
+        chipdoc_core::profile::CalibrationStatus::AgentCalibrated
+    );
+    assert!(!bundle_dir.join("raw_ir.json").exists());
+    assert!(bundle_dir.join("profile.json").exists());
+    assert!(workspace_dir
+        .join(".chipdoc")
+        .join("profiles")
+        .join("synth_vendor.json")
+        .exists());
+
+    let alias_reg =
+        query_registers_formatted(&resolved, "PORT_IO", 10, true).expect("query via alias");
+    assert!(alias_reg.contains("GPIO.DOUT"));
+
+    // 7i. Workspace status scan (with an unconverted PDF present alongside converted bundle)
     fs::write(
         workspace_dir.join("unconverted_errata.pdf"),
         b"%PDF-1.4 stub",

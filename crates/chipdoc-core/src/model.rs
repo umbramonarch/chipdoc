@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 /// Bounding box in top-down page coordinates (origin `(0.0, 0.0)` at top-left of page).
 /// `y0` is the top edge and `y1` is the bottom edge (`y0 <= y1`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct BBox {
     pub x0: f32,
     pub y0: f32,
@@ -99,7 +99,7 @@ impl BBox {
 }
 
 /// A positioned text span extracted from a page.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TextSpan {
     pub text: String,
     pub bbox: BBox,
@@ -107,6 +107,8 @@ pub struct TextSpan {
     pub is_bold: bool,
     pub is_mono: bool,
     pub consumed: bool,
+    #[serde(default)]
+    pub is_vertical: bool,
 }
 
 /// A horizontal line of assembled text spans on a page.
@@ -129,8 +131,15 @@ pub struct GridSegment {
     pub is_horizontal: bool,
 }
 
+/// An internal hyperlink annotation extracted from a PDF page (`page.links()`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageLink {
+    pub bbox: BBox,
+    pub target_page: usize, // 1-based destination page
+}
+
 /// Raw geometric and text primitives extracted from a single PDF page.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RawPageData {
     pub page_number: usize, // 1-based
     pub width: f32,
@@ -139,6 +148,8 @@ pub struct RawPageData {
     pub grid_segments: Vec<GridSegment>,
     pub graphic_bboxes: Vec<BBox>,
     pub image_bboxes: Vec<BBox>,
+    #[serde(default)]
+    pub links: Vec<PageLink>,
 }
 
 /// A bookmark entry from the PDF outline (Table of Contents).
@@ -205,6 +216,15 @@ pub struct XrefEntry {
     pub summary: String,
     pub location: String,
     pub page_number: usize,
+}
+
+/// A page-to-section line range mapping for `index/pages.tsv`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageIndexEntry {
+    pub page_number: usize,
+    pub section_file: String,
+    pub start_line: usize,
+    pub end_line: usize,
 }
 
 /// Ordered semantic elements assembled for a page.
@@ -331,6 +351,14 @@ pub struct SanityReport {
     pub estimated_tokens: usize,
     pub sanity_score: u8, // 0..=100
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub calibration_status: crate::profile::CalibrationStatus,
+    #[serde(default)]
+    pub vendor_signature: String,
+    #[serde(default)]
+    pub profile_source: Option<String>,
+    #[serde(default)]
+    pub calibration_reasons: Vec<String>,
 }
 
 /// Configuration for `chipdoc convert`.

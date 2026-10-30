@@ -73,6 +73,21 @@ pub fn detect_page_figures_with_options(
         }
     }
 
+    // Include vertical diagram/pinout text spans inside the page body so LQFP/QFN pinout
+    // diagrams bridge vertical pin labels between the package outline and the figure caption.
+    for sp in &page.spans {
+        if sp.is_vertical
+            && !sp.consumed
+            && sp.bbox.x0 > page.width * 0.085
+            && sp.bbox.x1 < page.width * 0.885
+            && sp.bbox.y0 >= page.height * 0.085
+            && sp.bbox.y1 <= page.height * 0.895
+            && !tables.iter().any(|t| t.bbox.overlaps(&sp.bbox, 2.0))
+        {
+            candidate_art_boxes.push(sp.bbox);
+        }
+    }
+
     let mut figures = Vec::new();
     let mut claimed_regions: Vec<BBox> = Vec::new();
 
@@ -88,49 +103,66 @@ pub fn detect_page_figures_with_options(
             continue;
         };
 
+        // Check if there is a side-by-side sibling figure caption on the same horizontal baseline
+        let (col_x0, col_x1) = find_caption_column_bounds(lines.as_slice(), line_idx, page.width);
+
         // Determine the vertical search window above the caption (`[y_limit_top, line.bbox.y0]`)
         // Stop at any preceding heading, table, figure caption, body paragraph, or already-claimed figure region.
         let mut y_limit_top = page.height * 0.085;
         for prev in lines[..line_idx].iter().rev() {
+            if (prev.bbox.y0 - line.bbox.y0).abs() <= 15.0
+                || prev.bbox.x1 < col_x0
+                || prev.bbox.x0 > col_x1
+            {
+                continue;
+            }
             let prev_t = prev.text.trim();
             if parse_valid_figure_caption(prev).is_some()
                 || prev_t.starts_with("Table ")
-                || is_prose_or_heading(prev_t, prev.is_bold, prev.font_size)
+                || is_prose_or_heading(prev, page.width)
             {
                 y_limit_top = y_limit_top.max(prev.bbox.y1 + 2.0);
                 break;
             }
         }
         for tb in tables {
-            if tb.bbox.y1 <= line.bbox.y0 + 4.0 {
+            if tb.bbox.y1 <= line.bbox.y0 + 4.0 && tb.bbox.x1 >= col_x0 && tb.bbox.x0 <= col_x1 {
                 y_limit_top = y_limit_top.max(tb.bbox.y1 + 4.0);
             }
         }
         for cr in &claimed_regions {
-            if cr.y1 <= line.bbox.y0 + 6.0 {
+            if cr.y1 <= line.bbox.y0 + 6.0 && cr.x1 >= col_x0 + 8.0 && cr.x0 <= col_x1 - 8.0 {
                 y_limit_top = y_limit_top.max(cr.y1 + 4.0);
             }
         }
 
         // Gather unclaimed art boxes inside `[y_limit_top, line.bbox.y0 + 8.0]` (caption BELOW figure)
-        // and cluster by vertical proximity to the caption (`max_gap = 42.0 pt`).
         let mut above_boxes: Vec<BBox> = candidate_art_boxes
             .iter()
             .copied()
             .filter(|b| {
-                b.y0 >= y_limit_top - 6.0
+                let cx = b.center_x();
+                cx >= col_x0
+                    && cx <= col_x1
+                    && b.y0 >= y_limit_top - 6.0
                     && b.y1 <= line.bbox.y0 + 8.0
                     && !claimed_regions.iter().any(|cr| cr.overlaps(b, 1.0))
             })
             .collect();
         above_boxes.sort_by(|a, b| b.y1.partial_cmp(&a.y1).unwrap_or(std::cmp::Ordering::Equal));
 
+        let has_large_above_art = above_boxes
+            .iter()
+            .any(|b| b.width() >= 120.0 && b.height() >= 80.0);
+        let max_above_caption_gap = if has_large_above_art { 250.0 } else { 95.0 };
+        let max_above_cluster_gap = if has_large_above_art { 180.0 } else { 55.0 };
+
         let mut art_region: Option<BBox> = None;
         if let Some(&first) = above_boxes.first() {
-            if line.bbox.y0 - first.y1 <= 45.0 {
+            if line.bbox.y0 - first.y1 <= max_above_caption_gap {
                 let mut acc = first;
                 for &b in above_boxes.iter().skip(1) {
-                    if acc.y0 - b.y1 <= 42.0 {
+                    if acc.y0 - b.y1 <= max_above_cluster_gap {
                         acc = acc.union(&b);
                     }
                 }
@@ -138,18 +170,18 @@ pub fn detect_page_figures_with_options(
             }
         }
 
-        // Include short diagram labels within `[region.y0 - 12.0, region.y1 + 12.0]` if art exists above
+        // Include diagram/pinout labels (including vertical pin spans) around `region` if art exists above
         if let Some(mut region) = art_region {
-            for prev in &lines[..line_idx] {
-                if prev.bbox.y0 >= y_limit_top
-                    && prev.bbox.y1 <= line.bbox.y0
-                    && prev.bbox.y0 >= region.y0 - 12.0
-                    && prev.bbox.y1 <= region.y1 + 12.0
-                    && prev.text.len() <= 45
-                {
-                    region = region.union(&prev.bbox);
-                }
-            }
+            region = expand_region_with_diagram_labels(
+                region,
+                &page.spans,
+                &lines[..line_idx],
+                y_limit_top,
+                line.bbox.y0,
+                col_x0,
+                col_x1,
+                page.width,
+            );
             if region.height() < 20.0 || region.width() < 35.0 {
                 art_region = None;
             } else {
@@ -162,22 +194,29 @@ pub fn detect_page_figures_with_options(
         if art_region.is_none() {
             let mut y_limit_bottom = page.height * 0.895;
             for next in lines.iter().skip(line_idx + 1) {
+                if (next.bbox.y0 - line.bbox.y0).abs() <= 15.0
+                    || next.bbox.x1 < col_x0
+                    || next.bbox.x0 > col_x1
+                {
+                    continue;
+                }
                 let next_t = next.text.trim();
                 if parse_valid_figure_caption(next).is_some()
                     || next_t.starts_with("Table ")
-                    || is_prose_or_heading(next_t, next.is_bold, next.font_size)
+                    || is_prose_or_heading(next, page.width)
                 {
                     y_limit_bottom = y_limit_bottom.min(next.bbox.y0 - 2.0);
                     break;
                 }
             }
             for tb in tables {
-                if tb.bbox.y0 >= line.bbox.y1 - 4.0 {
+                if tb.bbox.y0 >= line.bbox.y1 - 4.0 && tb.bbox.x1 >= col_x0 && tb.bbox.x0 <= col_x1
+                {
                     y_limit_bottom = y_limit_bottom.min(tb.bbox.y0 - 4.0);
                 }
             }
             for cr in &claimed_regions {
-                if cr.y0 >= line.bbox.y1 - 6.0 {
+                if cr.y0 >= line.bbox.y1 - 6.0 && cr.x1 >= col_x0 + 8.0 && cr.x0 <= col_x1 - 8.0 {
                     y_limit_bottom = y_limit_bottom.min(cr.y0 - 4.0);
                 }
             }
@@ -186,7 +225,10 @@ pub fn detect_page_figures_with_options(
                 .iter()
                 .copied()
                 .filter(|b| {
-                    b.y0 >= line.bbox.y0 - 6.0
+                    let cx = b.center_x();
+                    cx >= col_x0
+                        && cx <= col_x1
+                        && b.y0 >= line.bbox.y0 - 6.0
                         && b.y1 <= y_limit_bottom + 6.0
                         && !claimed_regions.iter().any(|cr| cr.overlaps(b, 1.0))
                 })
@@ -194,12 +236,17 @@ pub fn detect_page_figures_with_options(
             below_boxes
                 .sort_by(|a, b| a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal));
 
+            let has_large_below_art = below_boxes
+                .iter()
+                .any(|b| b.width() >= 120.0 && b.height() >= 80.0);
+            let max_below_caption_gap = if has_large_below_art { 180.0 } else { 95.0 };
+
             let mut below_region: Option<BBox> = None;
             if let Some(&first) = below_boxes.first() {
-                if first.y0 - line.bbox.y1 <= 45.0 {
+                if first.y0 - line.bbox.y1 <= max_below_caption_gap {
                     let mut acc = first;
                     for &b in below_boxes.iter().skip(1) {
-                        if b.y0 - acc.y1 <= 42.0 {
+                        if b.y0 - acc.y1 <= 55.0 {
                             acc = acc.union(&b);
                         }
                     }
@@ -208,16 +255,16 @@ pub fn detect_page_figures_with_options(
             }
 
             if let Some(mut region) = below_region {
-                for next in lines.iter().skip(line_idx + 1) {
-                    if next.bbox.y0 >= line.bbox.y1
-                        && next.bbox.y1 <= y_limit_bottom
-                        && next.bbox.y0 >= region.y0 - 12.0
-                        && next.bbox.y1 <= region.y1 + 12.0
-                        && next.text.len() <= 55
-                    {
-                        region = region.union(&next.bbox);
-                    }
-                }
+                region = expand_region_with_diagram_labels(
+                    region,
+                    &page.spans,
+                    &lines[line_idx + 1..],
+                    line.bbox.y1,
+                    y_limit_bottom,
+                    col_x0,
+                    col_x1,
+                    page.width,
+                );
                 if region.height() >= 20.0 && region.width() >= 35.0 {
                     art_region = Some(region);
                 }
@@ -231,8 +278,24 @@ pub fn detect_page_figures_with_options(
                     .expand(8.0, 6.0, page.width, page.height);
                 claimed_regions.push(full_bbox);
 
-                // Suppress text spans inside the figure region (or only the caption span when label suppression is disabled)
-                let suppress_bbox = if suppress_labels {
+                // Suppress text spans inside the figure region (or only the caption span when label suppression is disabled
+                // or when the region is a prose callout box containing >= 3 long sentences without diagram sub-boxes)
+                let prose_lines_in_region = lines
+                    .iter()
+                    .filter(|l| {
+                        region.contains_center_of(&l.bbox, 2.0)
+                            && l.text.trim().len() > 60
+                            && l.text.contains(['.', ',', ';'])
+                    })
+                    .count();
+                let internal_art_boxes = candidate_art_boxes
+                    .iter()
+                    .filter(|b| region.overlaps(b, 1.0))
+                    .count();
+                let is_prose_callout_box = prose_lines_in_region >= 3 && internal_art_boxes <= 2;
+
+                let effective_suppress = suppress_labels && !is_prose_callout_box;
+                let suppress_bbox = if effective_suppress {
                     full_bbox
                 } else {
                     line.bbox
@@ -240,7 +303,7 @@ pub fn detect_page_figures_with_options(
                 for sp in page.spans.iter_mut() {
                     if !sp.consumed && suppress_bbox.contains_center_of(&sp.bbox, 2.0) {
                         sp.consumed = true;
-                        if suppress_labels {
+                        if effective_suppress {
                             stats.spans_suppressed += 1;
                         }
                     }
@@ -272,19 +335,102 @@ pub fn detect_page_figures_with_options(
         }
     }
 
+    // Suppress any unconsumed CAD/diagram text spans embedded inside large raster images (`image_bboxes`)
+    if suppress_labels {
+        for img_box in &page.image_bboxes {
+            if img_box.width() >= 80.0 && img_box.height() >= 60.0 {
+                for sp in page.spans.iter_mut() {
+                    if !sp.consumed && img_box.contains_center_of(&sp.bbox, 2.0) {
+                        let st = sp.text.trim();
+                        if !st.starts_with("Figure") && !st.starts_with("Table") {
+                            sp.consumed = true;
+                            stats.spans_suppressed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     (figures, stats)
 }
 
-fn parse_valid_figure_caption(line: &TextLine) -> Option<(&str, String)> {
-    let t = line.text.trim();
-    if t.contains("...") || t.contains(". . .") {
+fn find_caption_column_bounds(lines: &[TextLine], line_idx: usize, page_w: f32) -> (f32, f32) {
+    let line = &lines[line_idx];
+    for (other_idx, other) in lines.iter().enumerate() {
+        if other_idx == line_idx {
+            continue;
+        }
+        if (other.bbox.y0 - line.bbox.y0).abs() <= 15.0
+            && (other.bbox.center_x() - line.bbox.center_x()).abs() >= 40.0
+            && parse_valid_figure_caption(other).is_some()
+        {
+            if line.bbox.center_x() < other.bbox.center_x() {
+                return (0.0, other.bbox.x0 - 4.0);
+            } else {
+                return (line.bbox.x0 - 15.0, page_w);
+            }
+        }
+    }
+    (0.0, page_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_region_with_diagram_labels(
+    mut region: BBox,
+    spans: &[crate::model::TextSpan],
+    window_lines: &[TextLine],
+    y_min: f32,
+    y_max: f32,
+    col_x0: f32,
+    col_x1: f32,
+    page_w: f32,
+) -> BBox {
+    let base_region = region;
+    for l in window_lines {
+        if l.bbox.y0 >= y_min
+            && l.bbox.y1 <= y_max
+            && l.bbox.x0 >= col_x0 - 4.0
+            && l.bbox.x1 <= col_x1 + 4.0
+            && l.bbox.y0 >= base_region.y0 - 85.0
+            && l.bbox.y1 <= base_region.y1 + 85.0
+            && l.bbox.x0 >= base_region.x0 - 85.0
+            && l.bbox.x1 <= base_region.x1 + 85.0
+            && !is_prose_or_heading(l, page_w)
+            && parse_valid_figure_caption(l).is_none()
+        {
+            region = region.union(&l.bbox);
+        }
+    }
+    for sp in spans {
+        if !sp.consumed
+            && sp.bbox.y0 >= y_min - 2.0
+            && sp.bbox.y1 <= y_max + 2.0
+            && sp.bbox.center_x() >= col_x0
+            && sp.bbox.center_x() <= col_x1
+            && sp.bbox.y0 >= base_region.y0 - 85.0
+            && sp.bbox.y1 <= base_region.y1 + 85.0
+            && sp.bbox.x0 >= base_region.x0 - 85.0
+            && sp.bbox.x1 <= base_region.x1 + 85.0
+            && sp.text.len() <= 45
+        {
+            region = region.union(&sp.bbox);
+        }
+    }
+    region
+}
+
+fn parse_valid_figure_caption(line: &TextLine) -> Option<(String, String)> {
+    let raw_t = line.text.trim();
+    if raw_t.contains("...") || raw_t.contains(". . .") {
         return None;
     }
+    let t = raw_t.trim_start_matches(['.', '\u{2022}', '-']).trim();
 
     static RE_FIG_CAP: OnceLock<Regex> = OnceLock::new();
     static RE_FIG_VERB: OnceLock<Regex> = OnceLock::new();
     let re = RE_FIG_CAP.get_or_init(|| {
-        Regex::new(r"^(?:Figure|Fig\.)\s+(\d+(?:[-\.]\d+)*)(?:([.:])\s*(.*)|\s+(.+))$")
+        Regex::new(r"^(?:Figure|Fig\.?)\s*(\d+(?:[-\.]\d+)*)(?:([.:])\s*(.*)|\s+(.+))$")
             .expect("valid regex")
     });
     let re_verb = RE_FIG_VERB.get_or_init(|| {
@@ -299,46 +445,74 @@ fn parse_valid_figure_caption(line: &TextLine) -> Option<(&str, String)> {
         return None;
     }
 
-    let fig_num = caps.get(1)?.as_str();
+    let fig_num = caps.get(1)?.as_str().to_string();
     let rest = caps
         .get(3)
         .or_else(|| caps.get(4))
         .map(|m| m.as_str().trim())
         .unwrap_or("");
 
+    let first_word = rest.split_whitespace().next().unwrap_or("");
+    let starts_lower_non_tech = rest.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && !first_word
+            .chars()
+            .skip(1)
+            .any(|c| c.is_ascii_uppercase() || c == '.');
+
     if rest.is_empty()
         || rest.starts_with(')')
         || rest.starts_with(',')
         || rest.starts_with(';')
-        || rest.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        || starts_lower_non_tech
         || re_verb.is_match(rest)
     {
         return None;
     }
 
-    Some((fig_num, t.to_string()))
+    let punct = caps.get(2).map(|m| m.as_str()).unwrap_or(".");
+    let normalized_caption = format!("Figure {fig_num}{punct} {rest}");
+    Some((fig_num, normalized_caption))
 }
 
-fn is_prose_or_heading(text: &str, is_bold: bool, font_size: f32) -> bool {
+fn is_prose_or_heading(line: &TextLine, page_width: f32) -> bool {
     static RE_SEC_HEAD: OnceLock<Regex> = OnceLock::new();
     let re =
         RE_SEC_HEAD.get_or_init(|| Regex::new(r"^\d+(?:\.\d+)*\s+[A-Z]").expect("valid regex"));
 
-    if (is_bold || font_size >= 10.0) && re.is_match(text) {
+    let text = line.text.trim();
+    if (line.is_bold || line.font_size >= 10.0) && re.is_match(text) {
         return true;
     }
-    if is_bold && font_size >= 9.5 && text.len() >= 12 {
-        return true;
-    }
-    if text.starts_with("• ")
-        || text.starts_with("- ")
-        || text.starts_with("Note")
-        || text.starts_with("CAUTION")
-        || text.starts_with("WARNING")
+    if line.is_bold
+        && line.font_size >= 10.5
+        && line.bbox.x0 <= page_width * 0.22
+        && text.len() >= 12
     {
         return true;
     }
-    text.len() >= 62 && text.split_whitespace().count() >= 9
+    if (text.starts_with("• ")
+        || text.starts_with("- ")
+        || text.starts_with("Note")
+        || text.starts_with("CAUTION")
+        || text.starts_with("WARNING"))
+        && line.bbox.x0 <= page_width * 0.25
+    {
+        return true;
+    }
+    if text.len() >= 62 && text.matches('=').count() < 2 {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let lower_words = words
+            .iter()
+            .filter(|w| {
+                w.len() >= 2
+                    && w.chars().all(|c| {
+                        c.is_ascii_lowercase() || matches!(c, ',' | '.' | ';' | ':' | '(' | ')')
+                    })
+            })
+            .count();
+        return words.len() >= 9 && lower_words * 2 >= words.len();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -361,6 +535,7 @@ mod tests {
                     font_size: 10.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -369,12 +544,14 @@ mod tests {
                     font_size: 10.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
             ],
             grid_segments: Vec::new(),
             graphic_bboxes: vec![BBox::new(100.0, 120.0, 460.0, 205.0)],
             image_bboxes: Vec::new(),
+            links: Vec::new(),
         };
 
         let (figures, stats) = detect_page_figures(&mut page, &[]);
@@ -396,6 +573,7 @@ mod tests {
                     font_size: 9.5,
                     is_bold: true,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -404,6 +582,7 @@ mod tests {
                     font_size: 8.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -412,6 +591,7 @@ mod tests {
                     font_size: 9.5,
                     is_bold: true,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -420,6 +600,7 @@ mod tests {
                     font_size: 8.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
             ],
@@ -429,6 +610,7 @@ mod tests {
                 BBox::new(100.0, 280.0, 450.0, 400.0),
             ],
             image_bboxes: Vec::new(),
+            links: Vec::new(),
         };
 
         let (figures, stats) = detect_page_figures(&mut page, &[]);
@@ -454,6 +636,7 @@ mod tests {
                     font_size: 9.5,
                     is_bold: true,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -462,6 +645,7 @@ mod tests {
                     font_size: 8.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 // Wrapped prose line without trailing period (>= 62 chars and >= 9 words)
@@ -472,6 +656,7 @@ mod tests {
                     font_size: 10.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 // Short continuation line after the wrapped prose line
@@ -481,12 +666,14 @@ mod tests {
                     font_size: 10.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
             ],
             grid_segments: Vec::new(),
             graphic_bboxes: vec![BBox::new(100.0, 120.0, 450.0, 220.0)],
             image_bboxes: Vec::new(),
+            links: Vec::new(),
         };
 
         let (figures, _stats) = detect_page_figures(&mut page, &[]);

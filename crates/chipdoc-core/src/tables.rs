@@ -7,14 +7,27 @@ use std::sync::OnceLock;
 /// (`GridSegment` horizontal/vertical rules) and text span coordinate alignment.
 /// Marks all `TextSpan`s consumed by extracted tables (and their captions) as `consumed = true`.
 pub fn extract_page_tables(page: &mut RawPageData) -> Vec<ExtractedTable> {
+    extract_page_tables_with_profile(page, &crate::profile::DocProfile::default())
+}
+
+/// Extracts structured tables from a single page using vector grid geometry and a `DocProfile`.
+pub fn extract_page_tables_with_profile(
+    page: &mut RawPageData,
+    profile: &crate::profile::DocProfile,
+) -> Vec<ExtractedTable> {
     let lines = assemble_text_lines(&page.spans, 2.5);
     if lines.is_empty() {
         return Vec::new();
     }
 
     // 1. Cluster horizontal grid segments into candidate table regions
-    let mut candidate_regions =
-        detect_grid_table_regions(&page.grid_segments, &lines, page.width, page.height);
+    let mut candidate_regions = detect_grid_table_regions_with_profile(
+        &page.grid_segments,
+        &lines,
+        page.width,
+        page.height,
+        profile,
+    );
 
     // Sort candidate regions top-to-bottom
     candidate_regions.sort_by(|a, b| {
@@ -26,7 +39,7 @@ pub fn extract_page_tables(page: &mut RawPageData) -> Vec<ExtractedTable> {
 
     let mut extracted = Vec::new();
     for (idx, cand) in candidate_regions.into_iter().enumerate() {
-        if let Some(table) = build_table_from_region(page, &lines, cand, idx + 1) {
+        if let Some(table) = build_table_from_region(page, &lines, cand, idx + 1, profile) {
             extracted.push(table);
         }
     }
@@ -77,7 +90,13 @@ fn is_table_caption(text: &str) -> bool {
     if rest.is_empty() {
         return false;
     }
-    if rest.chars().next().is_some_and(|c| c.is_ascii_lowercase()) || re_verb.is_match(rest) {
+    let first_word = rest.split_whitespace().next().unwrap_or("");
+    let starts_lower_non_tech = rest.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && !first_word
+            .chars()
+            .skip(1)
+            .any(|c| c.is_ascii_uppercase() || c == '.');
+    if starts_lower_non_tech || re_verb.is_match(rest) {
         return false;
     }
 
@@ -94,11 +113,21 @@ fn is_table_caption(text: &str) -> bool {
     true
 }
 
-fn is_bit_number_header_line(text: &str) -> bool {
+fn is_figure_caption_line(text: &str) -> bool {
+    static RE_FIG_LINE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_FIG_LINE.get_or_init(|| {
+        Regex::new(r"^\s*[.\u{2022}\-]?\s*(?:Figure|Fig\.?)\s*\d+(?:[-\.]\d+)*(?:[.:]|\s+[A-Za-z])")
+            .expect("valid regex")
+    });
+    let t = text.trim();
+    !t.contains("...") && !t.contains(". . .") && re.is_match(t)
+}
+
+pub(crate) fn is_bit_number_header_line(text: &str) -> bool {
     static RE_BIT_HDR: OnceLock<Regex> = OnceLock::new();
     let re = RE_BIT_HDR.get_or_init(|| {
         Regex::new(
-            r"^(?:31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4(?:\s+3\s+2\s+1\s+0)?)\b",
+            r"^(?:63\s+62\s+61\s+60|47\s+46\s+45\s+44|31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4(?:\s+3\s+2\s+1\s+0)?|0\s+1\s+2\s+3(?:\s+4\s+5\s+6\s+7)?|8\s+9\s+10\s+11|16\s+17\s+18\s+19)\b",
         )
         .expect("valid regex")
     });
@@ -107,12 +136,19 @@ fn is_bit_number_header_line(text: &str) -> bool {
 
 /// Groups horizontal and vertical vector segments into distinct table regions on the page.
 #[allow(clippy::too_many_lines)]
-fn detect_grid_table_regions(
+fn detect_grid_table_regions_with_profile(
     segments: &[GridSegment],
     lines: &[TextLine],
     page_w: f32,
     page_h: f32,
+    profile: &crate::profile::DocProfile,
 ) -> Vec<CandidateTableRegion> {
+    let custom_offset_res: Vec<Regex> = profile
+        .registers
+        .offset_line_regexes
+        .iter()
+        .filter_map(|pat| Regex::new(pat).ok())
+        .collect();
     let min_h_len = (page_w * 0.18).max(65.0);
     let top_margin = page_h * 0.065;
     let bottom_margin = page_h * 0.925;
@@ -200,16 +236,20 @@ fn detect_grid_table_regions(
                 }
                 let t = l.text.trim();
                 if is_table_caption(&l.text)
-                    || t.starts_with("Figure ")
-                    || t.starts_with("Fig.")
+                    || is_figure_caption_line(t)
                     || is_major_heading_line(l)
                     || t.starts_with("Address offset")
                     || t.starts_with("Address:")
+                    || t.starts_with("Offset:")
+                    || t.starts_with("Offset =")
                     || t.starts_with("Reset value")
+                    || t.starts_with("Reset:")
                     || t.starts_with("System reset value")
                     || t.starts_with("Backup domain reset")
+                    || t.starts_with("CSR ")
                     || is_prose_bitfield_line(t)
                     || is_bit_number_header_line(t)
+                    || custom_offset_res.iter().any(|re| re.is_match(t))
                 {
                     return true;
                 }
@@ -318,34 +358,56 @@ fn detect_grid_table_regions(
         let mut caption_bbox = None;
         let mut preceded_by_figure_caption = false;
         for line in lines.iter().rev() {
-            if line.bbox.y1 <= bbox.y0 + 8.0 && (bbox.y0 - line.bbox.y0) <= 45.0 {
+            if line.bbox.y1 <= bbox.y0 + 8.0 && (bbox.y0 - line.bbox.y0) <= 95.0 {
                 let lt = line.text.trim();
-                if is_table_caption(lt) {
+                if (bbox.y0 - line.bbox.y0) <= 45.0 && is_table_caption(lt) {
                     caption = Some(line.text.clone());
                     caption_bbox = Some(line.bbox);
                     break;
                 }
-                if lt.starts_with("Figure ") || lt.starts_with("Fig.") {
+                if is_figure_caption_line(lt) {
                     preceded_by_figure_caption = true;
+                    break;
+                }
+                if is_major_heading_line(line)
+                    || (lt.len() > 68 && lt.split_whitespace().count() >= 10)
+                {
                     break;
                 }
             }
         }
 
         // If the grid cluster is uncaptioned and associated with a `Figure X` caption
-        // (above within 45pt, inside bbox, or immediately below within 45pt),
-        // it is a vector block diagram or schematic figure, not a table.
+        // (above within 95pt, inside bbox, or below within 95pt without an intervening table/heading),
+        // it is a vector block diagram, pinout, or schematic figure, not a table.
         if caption.is_none() {
-            let has_figure_caption_inside_or_below = lines.iter().any(|line| {
-                let lt = line.text.trim();
-                if !(lt.starts_with("Figure ") || lt.starts_with("Fig.")) {
-                    return false;
-                }
-                let inside = line.bbox.y0 >= bbox.y0 - 4.0 && line.bbox.y1 <= bbox.y1 + 4.0;
-                let below = line.bbox.y0 >= bbox.y1 - 8.0 && line.bbox.y0 <= bbox.y1 + 45.0;
-                inside || below
+            let has_figure_caption_inside = lines.iter().any(|line| {
+                line.bbox.y0 >= bbox.y0 - 4.0
+                    && line.bbox.y1 <= bbox.y1 + 4.0
+                    && is_figure_caption_line(line.text.trim())
             });
-            if preceded_by_figure_caption || has_figure_caption_inside_or_below {
+            let mut has_figure_caption_below = false;
+            for line in lines {
+                if line.bbox.y0 >= bbox.y1 - 8.0 && line.bbox.y0 <= bbox.y1 + 190.0 {
+                    let lt = line.text.trim();
+                    if is_figure_caption_line(lt) {
+                        has_figure_caption_below = true;
+                        break;
+                    }
+                    let words: Vec<&str> = lt.split_whitespace().collect();
+                    let lower_words = words
+                        .iter()
+                        .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_lowercase()))
+                        .count();
+                    if is_table_caption(lt)
+                        || is_major_heading_line(line)
+                        || (lt.len() > 68 && words.len() >= 10 && lower_words * 2 >= words.len())
+                    {
+                        break;
+                    }
+                }
+            }
+            if preceded_by_figure_caption || has_figure_caption_inside || has_figure_caption_below {
                 continue;
             }
         }
@@ -380,6 +442,7 @@ fn build_table_from_region(
     page_lines: &[TextLine],
     cand: CandidateTableRegion,
     ordinal: usize,
+    profile: &crate::profile::DocProfile,
 ) -> Option<ExtractedTable> {
     // Gather all unconsumed spans inside the table bounding box
     let table_spans: Vec<TextSpan> = page
@@ -396,7 +459,13 @@ fn build_table_from_region(
     // Ignore visual 32-bit/16-bit register bit-box diagrams ("31 30 29 28 ...") so they are handled
     // by `suppress_visual_register_bitboxes` instead of being emitted as noisy 16-column tables.
     let internal_lines = assemble_text_lines(&table_spans, 2.2);
-    if looks_like_visual_register_bitbox(&internal_lines, page_lines, &cand.bbox, &cand.caption) {
+    if looks_like_visual_register_bitbox(
+        &internal_lines,
+        page_lines,
+        &cand.bbox,
+        &cand.caption,
+        &profile.registers.access_tokens,
+    ) {
         return None;
     }
 
@@ -475,19 +544,32 @@ fn build_table_from_region(
             continue;
         }
 
-        let mut row_cells = vec![String::new(); num_cols];
-        for (c_idx, &(cx0, cx1)) in col_intervals.iter().enumerate() {
-            let cell_spans: Vec<TextSpan> = row_spans
-                .iter()
-                .filter(|s| {
-                    let cx = s.bbox.center_x();
-                    cx >= cx0 - 2.0 && cx <= cx1 + 2.0
-                })
-                .cloned()
-                .collect();
+        let mut col_buckets: Vec<Vec<TextSpan>> = vec![Vec::new(); num_cols];
+        for sp in row_spans {
+            let cx = sp.bbox.center_x();
+            let mut best_col: Option<(usize, f32)> = None;
+            for (c_idx, &(cx0, cx1)) in col_intervals.iter().enumerate() {
+                let overlap = (sp.bbox.x1.min(cx1) - sp.bbox.x0.max(cx0)).max(0.0);
+                let score = if overlap > 0.0 {
+                    overlap + if cx >= cx0 && cx <= cx1 { 1000.0 } else { 0.0 }
+                } else if cx >= cx0 - 2.0 && cx <= cx1 + 2.0 {
+                    0.1
+                } else {
+                    0.0
+                };
+                if score > 0.0 && best_col.is_none_or(|(_, best_s)| score > best_s) {
+                    best_col = Some((c_idx, score));
+                }
+            }
+            if let Some((c_idx, _)) = best_col {
+                col_buckets[c_idx].push(sp);
+            }
+        }
 
-            if !cell_spans.is_empty() {
-                row_cells[c_idx] = format_cell_text(&cell_spans);
+        let mut row_cells = vec![String::new(); num_cols];
+        for (c_idx, bucket) in col_buckets.into_iter().enumerate() {
+            if !bucket.is_empty() {
+                row_cells[c_idx] = format_cell_text(&bucket);
             }
         }
 
@@ -519,8 +601,12 @@ fn build_table_from_region(
         return None;
     }
 
-    // Strip pure navigation link columns (such as TI's `Section: Go` column)
-    strip_navigation_columns(&mut headers, &mut body_rows);
+    // Strip pure navigation link columns (such as TI's `Section: Go` column or profile nav headers)
+    strip_navigation_columns_with_profile(
+        &mut headers,
+        &mut body_rows,
+        &profile.layout.nav_column_headers,
+    );
 
     // Drop completely empty columns
     drop_empty_columns(&mut headers, &mut body_rows);
@@ -561,6 +647,7 @@ fn looks_like_visual_register_bitbox(
     page_lines: &[TextLine],
     bbox: &BBox,
     caption: &Option<String>,
+    custom_access_tokens: &[String],
 ) -> bool {
     if let Some(cap) = caption {
         if cap.trim().starts_with("Table ") {
@@ -570,7 +657,7 @@ fn looks_like_visual_register_bitbox(
     static RE_BITS: OnceLock<Regex> = OnceLock::new();
     let re = RE_BITS.get_or_init(|| {
         Regex::new(
-            r"\b(?:31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4\s+3\s+2\s+1\s+0)\b",
+            r"\b(?:63\s+62\s+61\s+60|47\s+46\s+45\s+44|31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4\s+3\s+2\s+1\s+0|0\s+1\s+2\s+3\s+4\s+5\s+6\s+7)\b",
         )
         .expect("valid regex")
     });
@@ -590,14 +677,14 @@ fn looks_like_visual_register_bitbox(
         tokens.len() >= 4
             && tokens
                 .iter()
-                .all(|tok| is_bitbox_access_or_reserved_token(tok))
+                .all(|tok| is_bitbox_access_or_reserved_token(tok, custom_access_tokens))
     }) {
         return true;
     }
     false
 }
 
-fn is_bitbox_access_or_reserved_token(tok: &str) -> bool {
+pub(crate) fn is_bitbox_access_or_reserved_token(tok: &str, custom_tokens: &[String]) -> bool {
     matches!(
         tok,
         "rw" | "r"
@@ -611,17 +698,32 @@ fn is_bitbox_access_or_reserved_token(tok: &str) -> bool {
             | "Res"
             | "RESERVED"
             | "Reserved"
+            | "WARL"
+            | "WLRL"
+            | "WPRI"
+            | "W1C"
+            | "W1S"
+            | "RO"
+            | "RW"
+            | "WO"
+            | "R/W"
+            | "HS"
+            | "HC"
             | "R/W-0h"
             | "RO-0h"
             | "WO-0h"
             | "RW1C-0h"
-    ) || {
-        static RE_ACC_TOK: OnceLock<Regex> = OnceLock::new();
-        let re = RE_ACC_TOK.get_or_init(|| {
-            Regex::new(r"^(?:R/W|RO|WO|RW1C|RW1S|R|W)-[0-9A-Fa-fXxhb]+$").expect("valid regex")
-        });
-        re.is_match(tok)
-    }
+    ) || custom_tokens.iter().any(|ct| ct.eq_ignore_ascii_case(tok))
+        || {
+            static RE_ACC_TOK: OnceLock<Regex> = OnceLock::new();
+            let re = RE_ACC_TOK.get_or_init(|| {
+                Regex::new(
+                    r"^(?:R/W|RO|WO|RW1C|RW1S|W1C|W1S|WARL|WLRL|WPRI|RW|R|W)-[0-9A-Fa-fXxhb]+$",
+                )
+                .expect("valid regex")
+            });
+            re.is_match(tok)
+        }
 }
 
 fn build_row_intervals(h_rules: &[f32], lines: &[TextLine]) -> Vec<(f32, f32)> {
@@ -999,18 +1101,63 @@ fn split_and_flatten_headers(mut rows: Vec<Vec<String>>) -> (Vec<String>, Vec<Ve
     let r0 = &rows[0];
     let r1 = &rows[1];
 
-    // Check if r1 looks like sub-headers ("TYP", "MAX", "MIN", "UNIT", "VALUE")
-    let subheader_keywords = ["typ", "max", "min", "nom", "unit", "test", "cond"];
-    let r1_non_empty: Vec<&String> = r1.iter().filter(|c| !c.trim().is_empty()).collect();
+    let r0_non_empty: Vec<&str> = r0
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let r1_non_empty: Vec<&str> = r1
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+
+    // Case A: Sparse group banner row `r0` (e.g. "Pin Number" over 14 columns) where `r1` already has
+    // a complete, distinct column header in every column ("UFQFPN32 | LQFP32 | ... | Additional functions").
+    if rows.len() >= 3
+        && !r0_non_empty.is_empty()
+        && r0_non_empty.len() * 3 <= r0.len()
+        && r1_non_empty.len() == r0.len()
+        && r1_non_empty.iter().all(|c| c.len() <= 40 && *c != "-")
+    {
+        rows.remove(0);
+        let headers = rows.remove(0);
+        return (headers, rows);
+    }
+
+    // Check if r1 looks like sub-headers ("TYP", "MAX", "MIN", "UNIT", "(MHz)", "T J = 30°C")
+    // or repeats vertically-merged header cells from r0 ("Symbol", "Parameter", "Conditions", "Unit")
+    let subheader_keywords = [
+        "typ", "max", "min", "nom", "unit", "test", "cond", "(mhz)", "(khz)", "(v)", "(ma)", "(ua)",
+    ];
     let r1_matches = r1_non_empty
         .iter()
         .filter(|c| {
             let low = c.to_ascii_lowercase();
             subheader_keywords.iter().any(|k| low == *k)
+                || low.starts_with("t j =")
+                || low.starts_with("t a =")
+                || low.starts_with("v dd")
         })
         .count();
+    let repeated_cols = (0..r0.len())
+        .filter(|&col| {
+            let a = r0[col].trim();
+            let b = r1[col].trim();
+            !a.is_empty() && a.eq_ignore_ascii_case(b)
+        })
+        .count();
+    let r1_looks_like_header = r1_non_empty.len() >= 2
+        && r1_non_empty.iter().all(|c| c.len() <= 35 && *c != "-")
+        && !r1_non_empty.iter().all(|c| {
+            c.chars()
+                .all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-')
+        });
 
-    if rows.len() >= 3 && r1_non_empty.len() >= 2 && r1_matches * 2 >= r1_non_empty.len() {
+    if rows.len() >= 3
+        && r1_looks_like_header
+        && (r1_matches * 2 >= r1_non_empty.len() || repeated_cols >= 2)
+    {
         // Carry forward group headers across spanned sub-columns (e.g. "-40°C" across "TYP" and "MAX")
         let mut flattened = Vec::with_capacity(r0.len());
         let mut active_group = String::new();
@@ -1018,7 +1165,7 @@ fn split_and_flatten_headers(mut rows: Vec<Vec<String>>) -> (Vec<String>, Vec<Ve
             let top = r0[col].trim();
             let sub = r1[col].trim();
             if !top.is_empty() {
-                if sub.is_empty() {
+                if sub.is_empty() || top.eq_ignore_ascii_case(sub) {
                     active_group.clear();
                     flattened.push(top.to_string());
                 } else {
@@ -1039,12 +1186,42 @@ fn split_and_flatten_headers(mut rows: Vec<Vec<String>>) -> (Vec<String>, Vec<Ve
         return (flattened, body);
     }
 
-    let headers = rows.remove(0);
+    // Lift vertically-centered first-column header label ("Port", "Pin", "Symbol") when r0[0] is empty
+    let lift_col0 = if rows.len() >= 3
+        && r0.first().is_some_and(|c| c.trim().is_empty())
+        && r0_non_empty.len() * 4 >= r0.len() * 3
+    {
+        let c1 = r1.first().map(|s| s.trim()).unwrap_or("");
+        if matches!(
+            c1.to_ascii_lowercase().as_str(),
+            "port" | "pin" | "symbol" | "parameter" | "name"
+        ) {
+            Some(c1.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut headers = rows.remove(0);
+    if let Some(col0_label) = lift_col0 {
+        headers[0] = col0_label;
+    }
     (headers, rows)
 }
 
 /// Removes pure PDF navigation link columns (such as `Section` where every cell is `"Go"`).
+#[cfg(test)]
 fn strip_navigation_columns(headers: &mut Vec<String>, rows: &mut [Vec<String>]) {
+    strip_navigation_columns_with_profile(headers, rows, &[]);
+}
+
+fn strip_navigation_columns_with_profile(
+    headers: &mut Vec<String>,
+    rows: &mut [Vec<String>],
+    custom_nav_headers: &[String],
+) {
     if headers.is_empty() || rows.is_empty() {
         return;
     }
@@ -1053,11 +1230,25 @@ fn strip_navigation_columns(headers: &mut Vec<String>, rows: &mut [Vec<String>])
     while col > 0 {
         col -= 1;
         let h_low = headers[col].trim().to_ascii_lowercase();
+        let is_custom_nav = !h_low.is_empty()
+            && custom_nav_headers
+                .iter()
+                .any(|nh| nh.trim().eq_ignore_ascii_case(&h_low));
         let non_empty: Vec<&str> = rows
             .iter()
             .filter_map(|r| r.get(col).map(|s| s.trim()))
             .filter(|s| !s.is_empty())
             .collect();
+
+        if is_custom_nav {
+            headers.remove(col);
+            for r in rows.iter_mut() {
+                if col < r.len() {
+                    r.remove(col);
+                }
+            }
+            continue;
+        }
 
         if !non_empty.is_empty() {
             let go_count = non_empty
@@ -1170,6 +1361,7 @@ mod tests {
                 font_size: 9.0,
                 is_bold: false,
                 is_mono: false,
+                is_vertical: false,
                 consumed: false,
             },
             TextSpan {
@@ -1178,6 +1370,7 @@ mod tests {
                 font_size: 9.0,
                 is_bold: false,
                 is_mono: false,
+                is_vertical: false,
                 consumed: false,
             },
         ];
@@ -1257,6 +1450,7 @@ mod tests {
                     font_size: 8.5,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -1265,6 +1459,7 @@ mod tests {
                     font_size: 8.5,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -1273,6 +1468,7 @@ mod tests {
                     font_size: 8.5,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -1281,6 +1477,7 @@ mod tests {
                     font_size: 8.5,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -1289,6 +1486,7 @@ mod tests {
                     font_size: 8.5,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
             ],
@@ -1338,6 +1536,7 @@ mod tests {
             ],
             graphic_bboxes: Vec::new(),
             image_bboxes: Vec::new(),
+            links: Vec::new(),
         };
 
         let tables = extract_page_tables(&mut page);
@@ -1358,6 +1557,7 @@ mod tests {
                     font_size: 9.0,
                     is_bold: true,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -1366,6 +1566,7 @@ mod tests {
                     font_size: 9.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -1374,6 +1575,7 @@ mod tests {
                     font_size: 9.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
                 TextSpan {
@@ -1382,6 +1584,7 @@ mod tests {
                     font_size: 9.0,
                     is_bold: false,
                     is_mono: false,
+                    is_vertical: false,
                     consumed: false,
                 },
             ],
@@ -1403,6 +1606,7 @@ mod tests {
             ],
             graphic_bboxes: Vec::new(),
             image_bboxes: Vec::new(),
+            links: Vec::new(),
         };
 
         let tables = extract_page_tables(&mut page);

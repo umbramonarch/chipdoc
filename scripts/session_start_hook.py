@@ -35,6 +35,12 @@ def find_bundles(root: Path) -> list[dict]:
                         data = json.loads(meta_path.read_text(encoding="utf-8"))
                         meta = data.get("metadata", {})
                         sanity = data.get("sanity", {})
+                        cal_raw = sanity.get("calibration_status", "uncalibrated")
+                        cal_tag = (
+                            "calibrated"
+                            if cal_raw in ("agent_calibrated", "auto_verified")
+                            else cal_raw
+                        )
                         bundles.append(
                             {
                                 "stem": meta.get("doc_stem", child.name),
@@ -43,6 +49,7 @@ def find_bundles(root: Path) -> list[dict]:
                                 "regs": sanity.get("registers_indexed", 0),
                                 "tables": sanity.get("tables_extracted", 0),
                                 "xrefs": sanity.get("xrefs_indexed", 0),
+                                "cal_tag": cal_tag,
                             }
                         )
                     except Exception:
@@ -85,7 +92,7 @@ def main() -> int:
     lines: list[str] = ["[chipdoc] Hardware & Technical Document Intelligence active:"]
     if bundles:
         summary = ", ".join(
-            f"`{b['path']}` ({b['pages']}pp, {b['regs']} regs, {b['tables']} tables)"
+            f"`{b['path']}` [{b['cal_tag']}] ({b['pages']}pp, {b['regs']} regs, {b['tables']} tables)"
             for b in bundles
         )
         lines.append(f"- Indexed bundles ready: {summary}")

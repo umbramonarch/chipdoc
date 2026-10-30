@@ -1,9 +1,11 @@
 use crate::cleaner::{assemble_text_lines, is_boilerplate_line, slugify};
 use crate::model::{ExtractedTable, FigureRegion, PageBlock, RawPageData, TextLine, TocEntry};
+use crate::profile::{DocProfile, ShardingProfile};
 use crate::registers::{
-    build_bitmap_summary_from_table, infer_peripheral_from_register_name,
-    infer_peripheral_from_registers_heading, infer_peripheral_name,
-    parse_register_heading_with_lookahead,
+    build_bitmap_summary_from_table_with_profile, extract_offset_and_reset_from_text,
+    infer_peripheral_from_register_name, infer_peripheral_from_registers_heading,
+    infer_peripheral_name, parse_register_heading_candidate_text,
+    parse_register_heading_with_profile,
 };
 use regex::Regex;
 use std::sync::OnceLock;
@@ -15,6 +17,24 @@ pub fn assemble_page_blocks(
     tables: Vec<ExtractedTable>,
     figures: Vec<FigureRegion>,
     current_peripheral: &mut String,
+) -> Vec<PageBlock> {
+    assemble_page_blocks_with_profile(
+        page,
+        tables,
+        figures,
+        current_peripheral,
+        &DocProfile::default(),
+    )
+}
+
+/// Profile-aware page block assembler.
+#[allow(clippy::too_many_lines)]
+pub fn assemble_page_blocks_with_profile(
+    page: &RawPageData,
+    tables: Vec<ExtractedTable>,
+    figures: Vec<FigureRegion>,
+    current_peripheral: &mut String,
+    profile: &DocProfile,
 ) -> Vec<PageBlock> {
     let lines = assemble_text_lines(&page.spans, 2.5);
     let mut blocks: Vec<PageBlock> = Vec::new();
@@ -49,7 +69,9 @@ pub fn assemble_page_blocks(
 
         // Check if this line is a Register Definition Heading ("10.3.1 FSUB_0 (Offset = 400h)"
         // or "6.4.1 GPIO port mode register (GPIOx_MODER)" followed by "Address offset: 0x00")
-        if let Some(reg_head) = parse_register_heading_with_lookahead(&lines, line_idx) {
+        if let Some(reg_head) =
+            parse_register_heading_with_profile(&lines, line_idx, &profile.registers)
+        {
             flush_para(&mut para_buf, para_y0, &mut blocks);
             let reg_periph = if current_peripheral == "SYS" {
                 infer_peripheral_from_register_name(&reg_head.register_name)
@@ -73,21 +95,32 @@ pub fn assemble_page_blocks(
         }
 
         // Check if this line starts a prose bitfield definition ("Bits 31:0 ..." or "Bit 16 ...")
-        // so each bitfield description forms its own clean paragraph block
-        let is_bitfield_line = trimmed.starts_with("Bits ") || trimmed.starts_with("Bit ");
-        if is_bitfield_line && !para_buf.is_empty() {
+        // or a register address/reset metadata line so each forms its own clean paragraph block
+        let low_trim = trimmed.to_ascii_lowercase();
+        let is_bitfield_or_meta_line = trimmed.starts_with("Bits ")
+            || trimmed.starts_with("Bit ")
+            || low_trim.starts_with("address offset:")
+            || low_trim.starts_with("address:")
+            || low_trim.starts_with("offset:")
+            || low_trim.starts_with("offset =")
+            || low_trim.starts_with("reset value:")
+            || low_trim.starts_with("reset:")
+            || low_trim.starts_with("system reset value:")
+            || low_trim.starts_with("backup domain reset")
+            || low_trim.starts_with("rtc domain reset");
+        if is_bitfield_or_meta_line && !para_buf.is_empty() {
             flush_para(&mut para_buf, para_y0, &mut blocks);
         }
 
         // Check if this line is a numbered section heading or prominent bold heading
-        if let Some((lvl, clean_heading)) = classify_heading(line) {
+        if let Some((lvl, clean_heading)) = classify_heading_with_profile(line, &profile.sharding) {
             flush_para(&mut para_buf, para_y0, &mut blocks);
             if lvl <= 2 {
                 let inferred = infer_peripheral_name(&clean_heading);
                 if inferred != "SYS" {
                     *current_peripheral = inferred;
                 }
-            } else if lvl == 3 {
+            } else if lvl == 3 && *current_peripheral == "SYS" {
                 if let Some(inferred) = infer_peripheral_from_registers_heading(&clean_heading) {
                     *current_peripheral = inferred;
                 }
@@ -144,16 +177,36 @@ pub fn assemble_page_blocks(
     blocks
 }
 
-fn classify_heading(line: &TextLine) -> Option<(usize, String)> {
+fn classify_heading_with_profile(
+    line: &TextLine,
+    sharding: &ShardingProfile,
+) -> Option<(usize, String)> {
     static RE_NUM_SEC: OnceLock<Regex> = OnceLock::new();
+    static RE_CHAP_APP: OnceLock<Regex> = OnceLock::new();
     let re = RE_NUM_SEC.get_or_init(|| {
-        Regex::new(r"^(\d+(?:\.\d+){0,5})\s+([A-Z][A-Za-z0-9_/\-\s(),:&]{1,90})$")
+        Regex::new(r"^(\d+(?:\.\d+){0,5})\s+([A-Z][A-Za-z0-9_/\-\s(),:&\[\]=]{1,120})$")
+            .expect("valid regex")
+    });
+    let re_chap = RE_CHAP_APP.get_or_init(|| {
+        Regex::new(r"^(?i:(?:Chapter|Appendix)\s+[0-9A-Z]+)(?:[\.:]|\s+)(.+)$")
             .expect("valid regex")
     });
 
     let t = line.text.trim();
     if t.starts_with("Table ") || t.starts_with("Figure ") || t.starts_with("Fig.") {
         return None;
+    }
+
+    if let Some(ref pat) = sharding.heading_regex {
+        if let Ok(re_custom) = Regex::new(pat) {
+            if re_custom.is_match(t) && (line.is_bold || line.font_size >= 10.0) {
+                return Some((1, t.to_string()));
+            }
+        }
+    }
+
+    if (line.is_bold || line.font_size >= 10.5) && re_chap.is_match(t) {
+        return Some((1, t.to_string()));
     }
 
     if let Some(caps) = re.captures(t) {
@@ -243,7 +296,7 @@ fn classify_intervening_paragraph(
     t1_end: usize,
 ) -> Option<InterveningPara> {
     let trimmed = text.trim();
-    if trimmed.len() > 140 || para_page < t1_start || para_page > t1_end + 1 {
+    if trimmed.len() > 360 || para_page < t1_start || para_page > t1_end + 1 {
         return None;
     }
 
@@ -259,16 +312,106 @@ fn classify_intervening_paragraph(
 
     if re_page.is_match(trimmed) || re_cont.is_match(trimmed) {
         Some(InterveningPara::Noise)
-    } else if re_fn.is_match(trimmed) || (para_page == t1_end && !trimmed.contains('\n')) {
+    } else if re_fn.is_match(trimmed)
+        || (trimmed.len() <= 160 && para_page == t1_end && !trimmed.contains('\n'))
+    {
         Some(InterveningPara::Footnote)
     } else {
         None
     }
 }
 
+/// Promotes `PageBlock::Heading` blocks whose `Address offset:` metadata sits on the following
+/// page (or in subsequent paragraphs across a page boundary) into `PageBlock::RegisterHeading`.
+pub fn promote_cross_page_register_headings(blocks: &mut [PageBlock]) {
+    let mut active_periph = String::from("SYS");
+    for i in 0..blocks.len() {
+        let cand_info = match &blocks[i] {
+            PageBlock::Heading {
+                level,
+                text,
+                page,
+                y0,
+            } => {
+                if *level <= 2 {
+                    let inf = infer_peripheral_name(text);
+                    if inf != "SYS" {
+                        active_periph = inf;
+                    }
+                }
+                parse_register_heading_candidate_text(text).map(|(sec, reg)| (sec, reg, *page, *y0))
+            }
+            PageBlock::RegisterHeading { peripheral, .. } => {
+                if peripheral != "SYS" && !peripheral.is_empty() {
+                    active_periph = peripheral.clone();
+                }
+                None
+            }
+            _ => None,
+        };
+
+        let Some((section_num, register_name, page, y0)) = cand_info else {
+            continue;
+        };
+
+        let max_look = (i + 7).min(blocks.len());
+        let mut found_offset: Option<String> = None;
+        let mut found_reset: Option<String> = None;
+
+        for next_block in &blocks[(i + 1)..max_look] {
+            if next_block.page() > page + 1 {
+                break;
+            }
+            match next_block {
+                PageBlock::Heading { .. } | PageBlock::RegisterHeading { .. } => break,
+                PageBlock::Paragraph { text, .. } => {
+                    if text.starts_with("Bits ") || text.starts_with("Bit ") {
+                        break;
+                    }
+                    let (off, rst) = extract_offset_and_reset_from_text(text);
+                    if found_offset.is_none() {
+                        found_offset = off;
+                    }
+                    if found_reset.is_none() {
+                        found_reset = rst;
+                    }
+                    if found_offset.is_some() && found_reset.is_some() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(offset) = found_offset {
+            let peripheral = infer_peripheral_from_register_name(&register_name)
+                .unwrap_or_else(|| active_periph.clone());
+            let reset = found_reset.unwrap_or_else(|| "N/A".to_string());
+            blocks[i] = PageBlock::RegisterHeading {
+                section_num,
+                peripheral,
+                register: register_name,
+                offset,
+                reset,
+                description: None,
+                page,
+                y0,
+            };
+        }
+    }
+}
+
 /// Stitches multi-page `(continued)` tables across consecutive pages inside a block stream.
 /// Returns the number of multi-page table continuations stitched.
 pub fn stitch_multipage_tables(blocks: &mut Vec<PageBlock>) -> usize {
+    stitch_multipage_tables_with_profile(blocks, &DocProfile::default())
+}
+
+/// Profile-aware multi-page table stitcher and BitMapSummary injector.
+pub fn stitch_multipage_tables_with_profile(
+    blocks: &mut Vec<PageBlock>,
+    profile: &DocProfile,
+) -> usize {
     let mut stitched_count = 0usize;
     let mut i = 0;
     let mut pending_footnotes: Vec<PageBlock> = Vec::new();
@@ -360,8 +503,10 @@ pub fn stitch_multipage_tables(blocks: &mut Vec<PageBlock>) -> usize {
     let mut k = 0;
     while k < blocks.len() {
         let maybe_summary = match &blocks[k] {
-            PageBlock::Table { table, y0 } => build_bitmap_summary_from_table(table)
-                .map(|summary| (summary, table.page_start, (*y0 - 0.5).max(0.0))),
+            PageBlock::Table { table, y0 } => {
+                build_bitmap_summary_from_table_with_profile(table, &profile.registers)
+                    .map(|summary| (summary, table.page_start, (*y0 - 0.5).max(0.0)))
+            }
             _ => None,
         };
         if let Some((summary, page, y0)) = maybe_summary {
@@ -402,9 +547,49 @@ fn tables_are_continuation(t1: &ExtractedTable, t2: &ExtractedTable) -> bool {
                 return true;
             }
         }
-    } else if t1.headers == t2.headers && !t1.headers.is_empty() && t2.page_start == t1.page_end + 1
-    {
-        return true;
+    } else if !t1.headers.is_empty() && t2.page_start == t1.page_end + 1 {
+        if t1.headers == t2.headers {
+            return true;
+        }
+        // Handle multi-page tables where t1 flattened a 2-level group header while t2 repeated
+        // the sub-header row (or minor case/column-placeholder differences) across same-width grids.
+        if t1.headers.len() == t2.headers.len()
+            && t1.headers.len() >= 3
+            && (t1.bbox.x0 - t2.bbox.x0).abs() <= 15.0
+            && (t1.bbox.x1 - t2.bbox.x1).abs() <= 15.0
+        {
+            let matching_cols = t1
+                .headers
+                .iter()
+                .zip(t2.headers.iter())
+                .filter(|(h1, h2)| {
+                    let l1 = h1.trim().to_ascii_lowercase();
+                    let l2 = h2.trim().to_ascii_lowercase();
+                    !l1.is_empty()
+                        && !l2.is_empty()
+                        && (l1 == l2 || l1.ends_with(&l2) || l2.ends_with(&l1))
+                })
+                .count();
+            if matching_cols * 2 >= t1.headers.len() {
+                return true;
+            }
+            if let Some(r0) = t1.rows.first() {
+                if r0.len() == t2.headers.len() {
+                    let sub_matches = r0
+                        .iter()
+                        .zip(t2.headers.iter())
+                        .filter(|(c1, h2)| {
+                            let l1 = c1.trim().to_ascii_lowercase();
+                            let l2 = h2.trim().to_ascii_lowercase();
+                            !l1.is_empty() && l1 == l2
+                        })
+                        .count();
+                    if sub_matches * 2 >= t1.headers.len() {
+                        return true;
+                    }
+                }
+            }
+        }
     }
 
     false
@@ -433,7 +618,36 @@ fn extract_leading_chapter_num(title: &str) -> Option<&str> {
 /// Computes top-level section shards (`TocEntry` at `level == 0`) with inclusive `[start_page, end_page]`
 /// ranges covering all converted pages. Falls back to synthetic 25-page shards if the PDF has no bookmarks.
 pub fn compute_section_shards(toc: &[TocEntry], total_pages: usize) -> Vec<TocEntry> {
-    let top_entries: Vec<TocEntry> = toc
+    compute_section_shards_with_profile(toc, total_pages, &ShardingProfile::default())
+}
+
+/// Computes top-level section shards using bookmarks, recovered TOC links, or `sharding.manual_sections`.
+pub fn compute_section_shards_with_profile(
+    toc: &[TocEntry],
+    total_pages: usize,
+    sharding: &ShardingProfile,
+) -> Vec<TocEntry> {
+    let seeded_toc: Vec<TocEntry>;
+    let effective_toc = if !sharding.manual_sections.is_empty() {
+        seeded_toc = sharding
+            .manual_sections
+            .iter()
+            .enumerate()
+            .map(|(i, s)| TocEntry {
+                id: format!("{:02}", i + 1),
+                level: s.level,
+                title: s.title.clone(),
+                start_page: s.start_page.clamp(1, total_pages.max(1)),
+                end_page: total_pages.max(1),
+                slug: slugify(&s.title),
+            })
+            .collect();
+        &seeded_toc
+    } else {
+        toc
+    };
+
+    let top_entries: Vec<TocEntry> = effective_toc
         .iter()
         .filter(|e| e.level == 0 && e.start_page >= 1 && e.start_page <= total_pages)
         .cloned()
@@ -485,7 +699,7 @@ pub fn compute_section_shards(toc: &[TocEntry], total_pages: usize) -> Vec<TocEn
         merged[i].end_page = if next_start > merged[i].start_page {
             let shard_chap = extract_leading_chapter_num(&merged[i].title);
             let has_child_on_next_start = next_start <= total_pages
-                && toc.iter().any(|e| {
+                && effective_toc.iter().any(|e| {
                     e.level > 0
                         && e.start_page == next_start
                         && shard_chap.is_some()
