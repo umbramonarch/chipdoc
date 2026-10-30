@@ -24,6 +24,25 @@ All notable changes to this project are listed here. Versions follow
   - Automated repository hygiene (`scripts/check_repo_hygiene.py`), workspace dependency drift (`scripts/check_workspace_deps.py`), and `AGENTS.md` synchronization (`scripts/validate_agents_md.py`) gates wired into pre-commit hooks and CI.
   - Architecture documentation (`docs/architecture.md`), Mermaid diagrams (`docs/diagrams/*.mermaid`), operational runbooks (`docs/runbooks/*`), deployment observability guide (`docs/deployment-observability.md`), `.env.example`, `CONTRIBUTING.md`, and `SECURITY.md`.
 
+### Fixed
+
+- **Table Vertically Merged Cell (`rowspan`) & Header Reconstruction (`tables.rs`)**:
+  - Reconstructed vertically merged cells (`rowspan`) in multi-row tables (such as TI `Table 6-2. Pin Attributes`) by checking per-column horizontal `GridSegment` coverage across row boundaries, formatting merged cell spans once without boundary duplication, and propagating pin/identifier values across sub-rows.
+  - Inherited preceding section headings for uncaptioned specification tables (`7.1 Absolute Maximum Ratings`, `7.2 ESD Ratings`, `7.3 Recommended Operating Conditions`) and inferred semantic `SYMBOL | PARAMETER | TEST CONDITIONS` and `Offset | Register` headers in place of synthetic `Col N` placeholders.
+  - Prevented revision-history table cell notes (`Table 19: ...: Note 2 removed;`) from splitting bordered tables, prevented same-width adjacent bitfield tables from merging across `<NAME> Register` headings or repeated `Bits | Name | Description` header bands, and rejected uncaptioned source-code listing boxes from unruled table extraction.
+- **Register Summary Map, `<NAME> Register` Headings & Offset Disambiguation (`registers.rs`, `emitter.rs`)**:
+  - Added `<REG_NAME> Register` heading and `Table N. <REG_NAME> Register` caption recognition backed by per-section Register Summary (`Offset | Name | Group`) lookup tables.
+  - Validated `bits` column syntax (`is_valid_bit_spec`) before indexing `RegisterBitfield` rows so repeated headers or prose lines never enter `registers.tsv`.
+  - Disambiguated colliding register names at distinct offsets within the same peripheral (`CPU_INT_IIDX` vs `GEN_EVENT_IIDX` or `<REG>_<OFFSET>`) and tracked unique registers by `(peripheral, register, offset)`.
+- **Cleaner, Xref, Figure & Query Precision (`cleaner.rs`, `xref.rs`, `figures.rs`, `query.rs`)**:
+  - Repaired intra-word kerning splits (`"memo ry"` -> `"memory"`, `"instru ction"` -> `"instruction"`), rejoined split supply subscripts (`V DDA` -> `VDDA`, `V DDIO1` -> `VDDIO1`), and stripped standalone CAD drawing asset IDs (`MS44733V2`).
+  - Filtered 2-line wrapped "List of Figures" TOC entries in `figures.rs` and excluded `:line_number` location suffixes when matching numeric queries in `chipdoc figure`.
+  - Filtered short/trivial hex constants (`0x0000`, `0x1FFF`, `0xFFFFFFFF`) from `table_row` cross-references in `xref.rs` and excluded empty package columns from `xref.tsv` row previews.
+  - Enforced `periph_filter_ok` on template register matches (`TIM1_CR1`), suppressed short (`<= 3` char) suffix substring matches against bitfield names (`ADC_CR`, `RCC_CR`), and applied tiered exact-match cutoff in `chipdoc reg`.
+- **Calibration, CLI Flags, Logging & Cache Completeness (`profile.rs`, `sanity.rs`, `logging.rs`, `lib.rs`, `main.rs`)**:
+  - Retained `raw_ir.json` across calibration runs for repeatable `<150ms` re-calibration (with automatic source PDF fallback when `raw_ir.json` is absent) and eliminated false-positive `needs_calibration` triggers on pure datasheets.
+  - Enabled `allow_hyphen_values = true` on `--features` (`--features "-visual_bitbox_dedup"`), wired `StrictTableGrid` and `StructuredTelemetry` flags and `--log-format` into the pipeline and `calibrate` subcommand, made `.claudeignore` header insertion idempotent, and checked `pages.tsv` and `aliases.tsv` in `try_load_cached_bundle`.
+
 ## [1.1.0] - 2026-10-27
 
 ### Added

@@ -144,6 +144,7 @@ pub fn normalize_technical_text(input: &str) -> String {
     static RE_SPLIT_PAREN_IDENT: OnceLock<Regex> = OnceLock::new();
     static RE_SPLIT_SEC_MULTIDOT: OnceLock<Regex> = OnceLock::new();
     static RE_SPLIT_SEC_TWODOT: OnceLock<Regex> = OnceLock::new();
+    static RE_SPLIT_SUPPLY_SUB: OnceLock<Regex> = OnceLock::new();
     static RE_MULTI_SPACE: OnceLock<Regex> = OnceLock::new();
 
     let re_markup = RE_INLINE_MARKUP.get_or_init(|| {
@@ -173,6 +174,10 @@ pub fn normalize_technical_text(input: &str) -> String {
     });
     let re_sec_twodot = RE_SPLIT_SEC_TWODOT
         .get_or_init(|| Regex::new(r"^(\d{1,3})\s+\.(\d{1,3})\s+([A-Z])").expect("valid regex"));
+    let re_supply_sub = RE_SPLIT_SUPPLY_SUB.get_or_init(|| {
+        Regex::new(r"\b([VI])\s+(DDA|DDIO\d*|DD|SSA|SS|BAT|REF(?:INT|[+-])?)\b")
+            .expect("valid regex")
+    });
     let re_space = RE_MULTI_SPACE.get_or_init(|| Regex::new(r"[ \t]{2,}").expect("valid regex"));
 
     // Fast character-level replacements first
@@ -242,6 +247,9 @@ pub fn normalize_technical_text(input: &str) -> String {
     let s = re_sec_multidot.replace_all(&s, "$1.$2.$3").into_owned();
     let s = re_sec_twodot.replace_all(&s, "$1.$2 $3").into_owned();
 
+    // Rejoin split supply/reference subscript symbols (e.g. "V DDA" -> "VDDA", "V DDIO1" -> "VDDIO1")
+    let s = re_supply_sub.replace_all(&s, "$1$2").into_owned();
+
     re_space.replace_all(s.trim(), " ").into_owned()
 }
 
@@ -297,6 +305,14 @@ pub fn is_boilerplate_line(text: &str) -> bool {
             .expect("valid regex")
     });
     if re_toc.is_match(t) {
+        return true;
+    }
+
+    // Standalone CAD/figure drawing asset identifier (e.g. "MS44733V2", "MSv40108V1")
+    static RE_DRAWING_ID: OnceLock<Regex> = OnceLock::new();
+    let re_drawing =
+        RE_DRAWING_ID.get_or_init(|| Regex::new(r"(?i)^MSv?\d{4,6}V\d+$").expect("valid regex"));
+    if re_drawing.is_match(t) {
         return true;
     }
 
@@ -783,9 +799,16 @@ pub fn assemble_text_lines(spans: &[TextSpan], y_tolerance: f32) -> Vec<TextLine
                 let prev = &line_spans[idx - 1];
                 let gap = sp.bbox.x0 - prev.bbox.x1;
                 let min_font = sp.font_size.min(prev.font_size);
-                let space_thresh = (min_font * 0.06).max(0.45);
                 let style_changed =
                     prev.is_bold != sp.is_bold || (prev.font_size - sp.font_size).abs() >= 0.8;
+                let intra_word_continuation = !style_changed
+                    && prev.text.ends_with(|c: char| c.is_ascii_alphabetic())
+                    && sp.text.starts_with(|c: char| c.is_ascii_lowercase());
+                let space_thresh = if intra_word_continuation {
+                    (min_font * 0.145).max(1.15)
+                } else {
+                    (min_font * 0.06).max(0.45)
+                };
                 let phrase_boundary = style_changed
                     && gap > -1.5
                     && prev

@@ -506,16 +506,13 @@ fn query_single_register_formatted(
                     desc.to_string(),
                 );
 
-                let append_to_last = cards.last().is_some_and(|last| {
+                if let Some(card) = cards.last_mut().filter(|last| {
                     last.peripheral == periph
                         && last.register == reg
                         && last.offset == offset
                         && page_num >= last.start_page
                         && page_num <= last.end_page + 1
-                });
-
-                if append_to_last {
-                    let card = cards.last_mut().expect("non-empty");
+                }) {
                     if page_num > card.end_page {
                         card.end_page = page_num;
                         if card.start_page != card.end_page {
@@ -588,12 +585,12 @@ fn query_single_register_formatted(
                                 .is_some_and(|ph| periph_u == ph)
                                 && (reg_u == sym_upper || short_reg_u == sym_upper))));
 
-                let template_reg_match = hw_tokens_compatible(&card.register, &q.raw).is_some()
-                    || hw_tokens_compatible(&combined_under, &q.raw).is_some()
-                    || hw_tokens_compatible(&combined_short_under, &q.raw).is_some()
-                    || (periph_filter_ok
-                        && (hw_tokens_compatible(&card.register, &q.symbol).is_some()
-                            || hw_tokens_compatible(short_reg, &q.symbol).is_some()));
+                let template_reg_match = periph_filter_ok
+                    && (hw_tokens_compatible(&card.register, &q.raw).is_some()
+                        || hw_tokens_compatible(&combined_under, &q.raw).is_some()
+                        || hw_tokens_compatible(&combined_short_under, &q.raw).is_some()
+                        || hw_tokens_compatible(&card.register, &q.symbol).is_some()
+                        || hw_tokens_compatible(short_reg, &q.symbol).is_some());
 
                 let exact_bitfield_match = card.fields.iter().any(|(_, f, _, _, _)| {
                     let fu = f.to_ascii_uppercase();
@@ -621,17 +618,18 @@ fn query_single_register_formatted(
 
                 let substring_match = (periph_filter_ok
                     && (reg_u.contains(&sym_upper)
-                        || card
-                            .fields
-                            .iter()
-                            .any(|(_, f, _, _, _)| f.to_ascii_uppercase().contains(&sym_upper))
+                        || (sym_upper.len() >= 4
+                            && card.fields.iter().any(|(_, f, _, _, _)| {
+                                f.to_ascii_uppercase().contains(&sym_upper)
+                            }))
                         || combined_dot.contains(&raw_upper)
                         || combined_under.contains(&raw_upper)))
                     || (!q.explicit_sep
                         && (reg_u.contains(&raw_upper)
-                            || card.fields.iter().any(|(_, f, _, _, _)| {
-                                f.to_ascii_uppercase().contains(&raw_upper)
-                            })));
+                            || (raw_upper.len() >= 4
+                                && card.fields.iter().any(|(_, f, _, _, _)| {
+                                    f.to_ascii_uppercase().contains(&raw_upper)
+                                }))));
 
                 card.match_score = if hex_match || exact_reg_match {
                     5
@@ -652,6 +650,9 @@ fn query_single_register_formatted(
 
     let mut all_cards: Vec<RegCard> = per_bundle.into_iter().flatten().collect();
     all_cards.sort_by_key(|a| std::cmp::Reverse(a.match_score));
+    if let Some(best_score) = all_cards.first().map(|c| c.match_score).filter(|&s| s >= 4) {
+        all_cards.retain(|c| c.match_score == best_score);
+    }
 
     let total_found = all_cards.len();
     if total_found == 0 {
@@ -1312,47 +1313,39 @@ fn query_single_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) 
                             || contains_hw_token_bounded(&xsym_u, ph)
                     });
 
-                    let score: u8 =
-                        if xsym_u == raw_upper || (!q.explicit_sep && xsym_u == sym_upper) {
-                            4
-                        } else if hw_tokens_compatible(xsym, &q.raw).is_some()
-                            || (q.peripheral_hint.is_none()
-                                && (xperiph_u == raw_upper
-                                    || hw_tokens_compatible(xperiph, &q.raw).is_some()))
-                            || (periph_hint_ok && hw_tokens_compatible(xsym, &q.symbol).is_some())
-                        {
-                            3
-                        } else if contains_hw_token_bounded(&xsym_u, &raw_upper)
-                            || (periph_hint_ok && contains_hw_token_bounded(&xsym_u, &sym_upper))
-                            || alias_targets.iter().any(|at| {
-                                xsym_u == *at
-                                    || xperiph_u == *at
-                                    || hw_tokens_compatible(xsym, at).is_some()
-                            })
-                        {
-                            2
-                        } else {
-                            0
-                        };
-
-                    if score > 0 && seen_loc.insert((cols[1].to_string(), cols[4].to_string())) {
+                    let score: u8 = if xsym_u == raw_upper
+                        || (!q.explicit_sep && xsym_u == sym_upper)
+                    {
+                        4
+                    } else if hw_tokens_compatible(xsym, &q.raw).is_some()
+                        || (q.peripheral_hint.is_none()
+                            && (xperiph_u == raw_upper
+                                || hw_tokens_compatible(xperiph, &q.raw).is_some()))
+                        || (periph_hint_ok && hw_tokens_compatible(xsym, &q.symbol).is_some())
+                    {
+                        3
+                    } else if contains_hw_token_bounded(&xsym_u, &raw_upper)
+                        || (periph_hint_ok && contains_hw_token_bounded(&xsym_u, &sym_upper))
+                        || alias_targets.iter().any(|at| {
+                            xsym_u == *at
+                                || xperiph_u == *at
+                                || hw_tokens_compatible(xsym, at).is_some()
+                        })
+                    {
+                        2
+                    } else if contains_hw_token_bounded(&cols[3].to_ascii_uppercase(), &raw_upper) {
+                        1
+                    } else {
+                        0
+                    };
+                    if score == 0 {
+                        continue;
+                    }
+                    if seen_loc.insert((cols[1].to_string(), cols[4].to_string())) {
                         scored_hits.push((score, to_xref_row(&cols)));
                     }
                 }
-                // Pass 2: also include bounded summary matches whose location was not yet emitted
-                for line in content.lines().skip(1) {
-                    let cols: Vec<&str> = line.split('\t').collect();
-                    if cols.len() < 6 {
-                        continue;
-                    }
-                    if contains_hw_token_bounded(&cols[3].to_ascii_uppercase(), &raw_upper)
-                        && seen_loc.insert((cols[1].to_string(), cols[4].to_string()))
-                    {
-                        scored_hits.push((1, to_xref_row(&cols)));
-                    }
-                }
             } else {
-                // Fallback for v0.1 bundles that predate `index/xref.tsv`
                 for (kind, file) in [
                     ("section", "sections.tsv"),
                     ("register", "registers.tsv"),
@@ -1362,17 +1355,9 @@ fn query_single_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) 
                     if let Ok(c) = fs::read_to_string(bundle_dir.join("index").join(file)) {
                         for line in c.lines().skip(1) {
                             if contains_hw_token_bounded(&line.to_ascii_uppercase(), &sym_upper) {
-                                scored_hits.push((
-                                    1,
-                                    (
-                                        q.symbol.clone(),
-                                        kind.to_string(),
-                                        "-".into(),
-                                        line.replace('\t', " | "),
-                                        "-".into(),
-                                        "-".into(),
-                                    ),
-                                ));
+                                let summary = line.replace('\t', " | ");
+                                let row = [q.symbol.as_str(), kind, "-", &summary, "-", "-"];
+                                scored_hits.push((1, to_xref_row(&row)));
                             }
                         }
                     }
@@ -1440,14 +1425,31 @@ pub fn query_figures_formatted(
         let bundle_name = bundle_display_name(bundle_dir);
 
         for line in content.lines().skip(1) {
-            if !q_lower.is_empty() && !line.to_ascii_lowercase().contains(&q_lower) {
-                continue;
-            }
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() < 5 {
                 continue;
             }
-            let score = score_caption_or_id_hit(cols[0], cols[1], &q_lower);
+            let sec_file = cols[3].rsplit_once(':').map_or(cols[3], |(f, _)| f);
+            let cap_low = cols[1].to_ascii_lowercase();
+            let id_low = cols[0].to_ascii_lowercase();
+            let sec_low = sec_file.to_ascii_lowercase();
+            let is_pin_query = q_lower == "pin diagram" || q_lower == "pinout";
+            let matched = q_lower.is_empty()
+                || if q_lower.chars().all(|c| c.is_ascii_digit()) {
+                    id_low == format!("fig-{q_lower}") || contains_word_bounded(&cap_low, &q_lower)
+                } else {
+                    id_low.contains(&q_lower)
+                        || cap_low.contains(&q_lower)
+                        || sec_low.contains(&q_lower)
+                        || (is_pin_query
+                            && (cap_low.contains("-pin")
+                                || cap_low.contains("pinout")
+                                || sec_low.contains("pin-configuration")))
+                };
+            if !matched {
+                continue;
+            }
+            let score = score_caption_or_id_hit(cols[0], cols[1], &q_lower).max(1);
             hits.push((
                 score,
                 bundle_dir.clone(),
@@ -1469,20 +1471,17 @@ pub fn query_figures_formatted(
             let img_rel = line.split('\t').nth(2).unwrap_or("");
             !img_rel.is_empty() && !bdir.join(img_rel).exists()
         });
-    let pdfium = if needs_render {
-        Some(bind_pdfium(pdfium_dir)?)
-    } else {
-        None
-    };
+    let pdfium = needs_render.then(|| bind_pdfium(pdfium_dir)).transpose()?;
     let open_doc = match (&pdfium, render_pdf) {
-        (Some(p), Some(pdf_path)) => Some((
-            p.load_pdf_from_file(pdf_path, None)
+        (Some(p), Some(pdf_path)) => {
+            let doc = p
+                .load_pdf_from_file(pdf_path, None)
                 .map_err(|e| ChipdocError::Pdfium {
                     path: pdf_path.display().to_string(),
                     message: format!("{e:?}"),
-                })?,
-            pdf_path,
-        )),
+                })?;
+            Some((doc, pdf_path))
+        }
         _ => None,
     };
 
@@ -1493,9 +1492,9 @@ pub fn query_figures_formatted(
         let bbox_str = c.get(5).copied().unwrap_or("");
         let img_full = bdir.join(img_rel);
         let mut status_tag = if !img_rel.is_empty() && img_full.exists() {
-            "rendered".to_string()
+            "rendered"
         } else {
-            "lazy (not yet rendered)".to_string()
+            "lazy (not yet rendered)"
         };
 
         if let Some((ref doc, pdf_path)) = open_doc {
@@ -1506,7 +1505,7 @@ pub fn query_figures_formatted(
                     render_single_figure_crop_from_doc(
                         doc, pdf_path, page_num, bbox, &img_full, dpi,
                     )?;
-                    status_tag = "rendered on-demand".to_string();
+                    status_tag = "rendered on-demand";
                 }
             }
         }
@@ -1525,11 +1524,7 @@ fn parse_bbox_csv(s: &str) -> Option<BBox> {
         .split(',')
         .filter_map(|p| p.trim().parse::<f32>().ok())
         .collect();
-    if parts.len() == 4 {
-        Some(BBox::new(parts[0], parts[1], parts[2], parts[3]))
-    } else {
-        None
-    }
+    (parts.len() == 4).then(|| BBox::new(parts[0], parts[1], parts[2], parts[3]))
 }
 
 /// High-speed parallel search across one or more bundles using SIMD (`memchr::memmem`) for literals
@@ -1568,7 +1563,7 @@ pub fn parallel_bundle_search(
         let bundle_name = bundle_display_name(bundle_dir);
 
         // 1. TSV index searches
-        for (enabled, label, filename) in [
+        let index_specs = [
             (
                 k == "all" || k.starts_with("reg"),
                 "Registers (`index/registers.tsv`)",
@@ -1589,7 +1584,8 @@ pub fn parallel_bundle_search(
                 "Cross-Refs (`index/xref.tsv`)",
                 "xref.tsv",
             ),
-        ] {
+        ];
+        for (enabled, label, filename) in index_specs {
             if !enabled {
                 continue;
             }

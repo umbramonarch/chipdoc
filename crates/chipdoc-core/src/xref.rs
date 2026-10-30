@@ -48,7 +48,7 @@ pub fn build_xref_graph(indexes: &BundleIndexes) -> Vec<XrefEntry> {
     }
 
     // 2. Index unique registers and their bitfields
-    let mut seen_reg_headers: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen_reg_headers: HashSet<(String, String, String, String)> = HashSet::new();
     for bf in &indexes.registers {
         let periph = if bf.peripheral == "SYS" || bf.peripheral.is_empty() {
             if let Some((prefix, _)) = bf.register.split_once('_') {
@@ -66,7 +66,12 @@ pub fn build_xref_graph(indexes: &BundleIndexes) -> Vec<XrefEntry> {
         };
 
         let reg_loc = format!("{}:{}", bf.section_file, bf.line_number.saturating_sub(2));
-        let reg_key = (periph.clone(), bf.register.clone(), bf.section_file.clone());
+        let reg_key = (
+            periph.clone(),
+            bf.register.clone(),
+            bf.offset.clone(),
+            bf.section_file.clone(),
+        );
         if seen_reg_headers.insert(reg_key) {
             push_unique(XrefEntry {
                 symbol: bf.register.clone(),
@@ -177,7 +182,7 @@ pub fn build_xref_graph(indexes: &BundleIndexes) -> Vec<XrefEntry> {
         // Extract symbols from all columns of table rows, skipping pure package-pin coordinate columns
         for (row_idx, row) in tb.rows.iter().enumerate() {
             let row_line = tb.line_number + 2 + row_idx;
-            let row_preview = truncate_summary(&row.join(" | "), 100);
+            let row_preview = format_table_row_preview(row, &pkg_col_flags, 100);
             for (col_idx, cell) in row.iter().enumerate() {
                 if pkg_col_flags.get(col_idx).copied().unwrap_or(false) {
                     continue;
@@ -187,6 +192,7 @@ pub fn build_xref_graph(indexes: &BundleIndexes) -> Vec<XrefEntry> {
                         let sym = normalize_hw_token(m.as_str());
                         if (sym.len() >= 3 || sym.starts_with("0x"))
                             && is_meaningful_hw_symbol(&sym)
+                            && is_meaningful_table_cell_symbol(&sym)
                         {
                             push_unique(XrefEntry {
                                 symbol: sym,
@@ -256,9 +262,50 @@ fn is_package_pin_column_header(header: &str) -> bool {
         return false;
     }
     const PKG_KEYWORDS: &[&str] = &[
-        "lqfp", "ufqfpn", "wlcsp", "so8", "tssop", "vqfn", "sot", "vfc", "zcm", "bga",
+        "lqfp", "ufqfpn", "wlcsp", "so8", "tssop", "vqfn", "sot", "vfc", "zcm", "bga", "qfn",
+        "vssop", "wqfn",
     ];
     PKG_KEYWORDS.iter().any(|kw| h.contains(kw)) || h.ends_with(" pin") || h.ends_with("ball")
+}
+
+fn format_table_row_preview(row: &[String], pkg_col_flags: &[bool], max_len: usize) -> String {
+    let meaningful: Vec<&str> = row
+        .iter()
+        .enumerate()
+        .filter(|(idx, c)| {
+            let t = c.trim();
+            !t.is_empty() && t != "-" && !pkg_col_flags.get(*idx).copied().unwrap_or(false)
+        })
+        .map(|(_, c)| c.trim())
+        .collect();
+    if !meaningful.is_empty() {
+        return truncate_summary(&meaningful.join(" | "), max_len);
+    }
+    let fallback: Vec<&str> = row
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+    truncate_summary(&fallback.join(" | "), max_len)
+}
+
+fn is_meaningful_table_cell_symbol(sym: &str) -> bool {
+    let hex_digits = if let Some(rest) = sym.strip_prefix("0x").or_else(|| sym.strip_prefix("0X")) {
+        Some(rest)
+    } else if let Some(rest) = sym.strip_suffix(['h', 'H']) {
+        rest.chars().all(|c| c.is_ascii_hexdigit()).then_some(rest)
+    } else {
+        None
+    };
+    if let Some(digits) = hex_digits {
+        if digits.len() < 6 {
+            return false;
+        }
+        let all_zero = digits.chars().all(|c| c == '0');
+        let all_f = digits.chars().all(|c| c.eq_ignore_ascii_case(&'F'));
+        return !all_zero && !all_f;
+    }
+    true
 }
 
 fn is_meaningful_hw_symbol(sym: &str) -> bool {

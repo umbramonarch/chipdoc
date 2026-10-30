@@ -368,6 +368,10 @@ fn test_cli_end_to_end_subcommands() {
     assert!(batch_xref_out.contains("PA10"));
 
     let calibrate_out = run_chipdoc(&[
+        "--features",
+        "-visual_bitbox_dedup,+strict_table_grid",
+        "--log-format",
+        "json",
         "calibrate",
         bundle_str,
         "--profile-json",
@@ -378,6 +382,12 @@ fn test_cli_end_to_end_subcommands() {
     let alias_reg_out = run_chipdoc(&["reg", bundle_str, "EVENT_BUS"]);
     assert!(alias_reg_out.contains("GPIO.FSUB_0"));
 
-    let status_after_cal = run_chipdoc(&["status", ws_str, "--compact"]);
+    let status_after_cal = run_chipdoc(&[
+        "--features",
+        "-visual_bitbox_dedup",
+        "status",
+        ws_str,
+        "--compact",
+    ]);
     assert!(status_after_cal.contains("[calibrated]"));
 }

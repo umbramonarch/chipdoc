@@ -83,6 +83,48 @@ pub fn compute_sanity_report(indexes: &BundleIndexes, inputs: SanityInputs) -> S
             "Detected top-level section title starting with 'Table ' or 'Figure '.".to_string(),
         );
     }
+    if indexes.unique_registers_count == 0 && !indexes.registers.is_empty() {
+        score -= 15;
+        warnings.push(format!(
+            "Indexed {} bitfields with 0 matched register headings (orphaned bitfields).",
+            indexes.registers.len()
+        ));
+    }
+    if indexes.tables.len() >= 5 {
+        let dummy_header_tables = indexes
+            .tables
+            .iter()
+            .filter(|tb| {
+                tb.headers
+                    .iter()
+                    .filter(|h| {
+                        h.strip_prefix("Col ").is_some_and(|rest| {
+                            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                        })
+                    })
+                    .count()
+                    >= 2
+            })
+            .count();
+        if dummy_header_tables * 100 > indexes.tables.len() * 50 {
+            score -= 10;
+            warnings.push(format!(
+                "{dummy_header_tables} of {} tables have synthetic 'Col N' placeholder headers.",
+                indexes.tables.len()
+            ));
+        }
+    }
+    let shredded_wide_tables = indexes
+        .tables
+        .iter()
+        .filter(|tb| tb.headers.len() > 38)
+        .count();
+    if shredded_wide_tables > 0 {
+        score -= 5;
+        warnings.push(format!(
+            "Detected {shredded_wide_tables} overly wide table(s) (>38 columns)."
+        ));
+    }
 
     SanityReport {
         chipdoc_version: env!("CARGO_PKG_VERSION").to_string(),

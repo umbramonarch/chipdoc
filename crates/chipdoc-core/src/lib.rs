@@ -35,8 +35,8 @@ use crate::pdf_loader::{
 };
 use crate::profile::{
     discover_profile_for_document, evaluate_calibration, infer_vendor_signature, load_raw_ir,
-    remove_raw_ir, save_calibration_probe, save_profile_to_bundle_and_workspace, save_raw_ir,
-    CachedRawIr, CalibrationStatus, DocProfile,
+    save_calibration_probe, save_profile_to_bundle_and_workspace, save_raw_ir, CachedRawIr,
+    CalibrationStatus, DocProfile,
 };
 use crate::query::load_bundle_status;
 use crate::registers::{
@@ -101,8 +101,15 @@ fn try_load_cached_bundle(
     };
     let candidate_dir = config.output_root.join(stem);
     let index_md_path = candidate_dir.join("INDEX.md");
-    let xref_tsv_path = candidate_dir.join("index").join("xref.tsv");
-    if !index_md_path.exists() || !xref_tsv_path.exists() {
+    let index_dir = candidate_dir.join("index");
+    let xref_tsv_path = index_dir.join("xref.tsv");
+    let pages_tsv_path = index_dir.join("pages.tsv");
+    let aliases_tsv_path = index_dir.join("aliases.tsv");
+    if !index_md_path.exists()
+        || !xref_tsv_path.exists()
+        || !pages_tsv_path.exists()
+        || !aliases_tsv_path.exists()
+    {
         return (None, None);
     }
     let Ok((hash, file_len)) = compute_pdf_fingerprint(&config.input_pdf) else {
@@ -186,83 +193,12 @@ fn extract_all_pages(
     }
 }
 
-/// Executes the full `chipdoc` conversion pipeline on a PDF and writes an Agent Documentation Bundle.
-/// When `!config.force` and `config.page_filter.is_none()`, returns an existing up-to-date bundle
-/// in <2ms if the source PDF fingerprint matches `meta.json`.
-pub fn convert_pdf(config: &ConvertConfig) -> Result<ConversionBundle> {
-    let start_ts = Instant::now();
-    let flags = FeatureFlags::from_env_and_overrides(config.feature_overrides.as_deref());
-    let trace_ctx = TraceContext::from_env();
-    let root_span = TraceSpan::start_with_context("convert_pdf", trace_ctx.clone());
-    let mut metrics = MetricsRegistry::new();
-    let mut tracker = ErrorTracker::from_env();
-    tracker.set_trace_id(&trace_ctx.trace_id);
-    tracker.set_source_file(config.input_pdf.display().to_string());
-
-    let (cached_bundle, precomputed_fp) = try_load_cached_bundle(config, start_ts);
-    if let Some(cached) = cached_bundle {
-        metrics.inc_counter("chipdoc_cache_hits_total", 1);
-        metrics.record_span(&root_span.finish());
-        let _ = metrics.export_if_configured();
-        return Ok(cached);
-    }
-
-    tracker.set_stage(PipelineStage::PdfLoad.as_str());
-    if flags.is_enabled(FeatureFlag::ErrorBreadcrumbs) {
-        tracker.add_breadcrumb(
-            "pdf_load",
-            format!("Binding PDFium and loading {}", config.input_pdf.display()),
-            "info",
-        );
-    }
-    let load_span = root_span.start_stage(PipelineStage::PdfLoad);
-    let pdfium = bind_pdfium(config.pdfium_lib_dir.as_deref()).inspect_err(|e| {
-        tracker.capture_error(e);
-        let _ = tracker.flush_if_configured();
-    })?;
-
-    // 1. Load PDF metadata, outline tree, and raw page primitives
-    let (doc, metadata, toc, mut raw_pages) = load_pdf_document_with_fingerprint(
-        &pdfium,
-        &config.input_pdf,
-        config.page_filter.as_deref(),
-        precomputed_fp,
-    )
-    .inspect_err(|e| {
-        tracker.capture_error(e);
-        let _ = tracker.flush_if_configured();
-    })?;
-    metrics.record_span(&load_span.finish());
-
-    let vendor_sig = infer_vendor_signature(&metadata, &raw_pages);
-    let (profile, profile_source) =
-        discover_profile_for_document(&config.output_root, &metadata.doc_stem, &vendor_sig);
-    let uncleaned_ir = CachedRawIr {
-        metadata: metadata.clone(),
-        toc: toc.clone(),
-        raw_pages: raw_pages.clone(),
-    };
-
-    // 2. Clean running headers/footers, boilerplate, and normalize Unicode/subscripts
-    tracker.set_stage(PipelineStage::CleanPages.as_str());
-    let clean_span = root_span.start_stage(PipelineStage::CleanPages);
-    let clean_stats = clean_pages_with_profile(&mut raw_pages, &profile.layout);
-    metrics.record_span(&clean_span.finish());
-
-    // 3. Process each page (parallel via Rayon when enabled):
-    //    a) Reconstruct geometric tables
-    //    b) Deduplicate visual 16-/32-bit register bit-boxes
-    //    c) Detect vector/raster figures and suppress scrambled diagram labels
-    tracker.set_stage(PipelineStage::ExtractTables.as_str());
-    let extract_span = root_span.start_stage(PipelineStage::ExtractTables);
-    let dedup_span = root_span.start_stage(PipelineStage::DedupBitboxes);
-    let detect_fig_span = root_span.start_stage(PipelineStage::DetectFigures);
-    let per_page_extracted = extract_all_pages(&mut raw_pages, &flags, &profile);
-    metrics.record_span(&detect_fig_span.finish());
-    metrics.record_span(&dedup_span.finish());
-    metrics.record_span(&extract_span.finish());
-
-    // 4. Assemble ordered page blocks and collect figure regions for rendering
+fn assemble_all_page_blocks(
+    raw_pages: &[RawPageData],
+    per_page_extracted: Vec<PageExtractionOutput>,
+    toc: &[TocEntry],
+    profile: &DocProfile,
+) -> (Vec<PageBlock>, Vec<FigureRegion>, usize, usize, usize) {
     let mut all_blocks: Vec<PageBlock> = Vec::new();
     let mut all_figures = Vec::new();
     let mut visual_bitboxes_deduplicated = 0usize;
@@ -294,10 +230,148 @@ pub fn convert_pdf(config: &ConvertConfig) -> Result<ConversionBundle> {
             tables,
             figures,
             &mut current_peripheral,
-            &profile,
+            profile,
         );
         all_blocks.extend(page_blocks);
     }
+
+    (
+        all_blocks,
+        all_figures,
+        visual_bitboxes_deduplicated,
+        figures_detected,
+        figure_text_spans_suppressed,
+    )
+}
+
+fn has_custom_extraction_rules(profile: &DocProfile) -> bool {
+    profile.layout != crate::profile::LayoutProfile::default()
+        || profile.registers != crate::profile::RegisterProfile::default()
+        || profile.sharding != crate::profile::ShardingProfile::default()
+}
+
+fn locate_source_pdf(bundle_dir: &Path, file_name: &str) -> Option<std::path::PathBuf> {
+    if file_name.is_empty() {
+        return None;
+    }
+    let output_root = bundle_dir.parent().unwrap_or_else(|| Path::new("."));
+    let workspace_root = output_root.parent().unwrap_or(output_root);
+    let candidates = [
+        output_root.join(file_name),
+        workspace_root.join(file_name),
+        workspace_root.join("samples").join(file_name),
+        std::path::PathBuf::from("samples").join(file_name),
+        std::path::PathBuf::from(file_name),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Executes the full `chipdoc` conversion pipeline on a PDF and writes an Agent Documentation Bundle.
+/// When `!config.force` and `config.page_filter.is_none()`, returns an existing up-to-date bundle
+/// in <2ms if the source PDF fingerprint matches `meta.json`.
+pub fn convert_pdf(config: &ConvertConfig) -> Result<ConversionBundle> {
+    let start_ts = Instant::now();
+    let flags = FeatureFlags::from_env_and_overrides(config.feature_overrides.as_deref());
+    let telemetry_on = flags.is_enabled(FeatureFlag::StructuredTelemetry);
+    let trace_ctx = TraceContext::from_env();
+    let root_span = TraceSpan::start_with_context("convert_pdf", trace_ctx.clone());
+    let mut metrics = MetricsRegistry::new();
+    let mut tracker = ErrorTracker::from_env();
+    tracker.set_trace_id(&trace_ctx.trace_id);
+    tracker.set_source_file(config.input_pdf.display().to_string());
+
+    let (cached_bundle, precomputed_fp) = try_load_cached_bundle(config, start_ts);
+    if let Some(cached) = cached_bundle {
+        log::debug!(
+            target: "chipdoc::convert",
+            "Cache hit for {} ({}ms)",
+            config.input_pdf.display(),
+            cached.sanity.elapsed_ms
+        );
+        if telemetry_on {
+            metrics.inc_counter("chipdoc_cache_hits_total", 1);
+            metrics.record_span(&root_span.finish());
+            let _ = metrics.export_if_configured();
+        }
+        return Ok(cached);
+    }
+
+    tracker.set_stage(PipelineStage::PdfLoad.as_str());
+    if flags.is_enabled(FeatureFlag::ErrorBreadcrumbs) {
+        tracker.add_breadcrumb(
+            "pdf_load",
+            format!("Binding PDFium and loading {}", config.input_pdf.display()),
+            "info",
+        );
+    }
+    let load_span = root_span.start_stage(PipelineStage::PdfLoad);
+    let pdfium = bind_pdfium(config.pdfium_lib_dir.as_deref()).inspect_err(|e| {
+        tracker.capture_error(e);
+        let _ = tracker.flush_if_configured();
+    })?;
+
+    // 1. Load PDF metadata, outline tree, and raw page primitives
+    let (doc, metadata, toc, mut raw_pages) = load_pdf_document_with_fingerprint(
+        &pdfium,
+        &config.input_pdf,
+        config.page_filter.as_deref(),
+        precomputed_fp,
+    )
+    .inspect_err(|e| {
+        tracker.capture_error(e);
+        let _ = tracker.flush_if_configured();
+    })?;
+    if telemetry_on {
+        metrics.record_span(&load_span.finish());
+    }
+    log::debug!(
+        target: "chipdoc::convert",
+        "Loaded {} ({} pages, {} TOC entries)",
+        metadata.doc_stem,
+        raw_pages.len(),
+        toc.len()
+    );
+
+    let vendor_sig = infer_vendor_signature(&metadata, &raw_pages);
+    let (mut profile, profile_source) =
+        discover_profile_for_document(&config.output_root, &metadata.doc_stem, &vendor_sig);
+    if flags.is_enabled(FeatureFlag::StrictTableGrid) {
+        profile.layout.strict_table_grid = true;
+    }
+    let uncleaned_ir = CachedRawIr {
+        metadata: metadata.clone(),
+        toc: toc.clone(),
+        raw_pages: raw_pages.clone(),
+    };
+
+    // 2. Clean running headers/footers, boilerplate, and normalize Unicode/subscripts
+    tracker.set_stage(PipelineStage::CleanPages.as_str());
+    let clean_span = root_span.start_stage(PipelineStage::CleanPages);
+    let clean_stats = clean_pages_with_profile(&mut raw_pages, &profile.layout);
+    if telemetry_on {
+        metrics.record_span(&clean_span.finish());
+    }
+
+    // 3. Process each page (parallel via Rayon when enabled)
+    tracker.set_stage(PipelineStage::ExtractTables.as_str());
+    let extract_span = root_span.start_stage(PipelineStage::ExtractTables);
+    let dedup_span = root_span.start_stage(PipelineStage::DedupBitboxes);
+    let detect_fig_span = root_span.start_stage(PipelineStage::DetectFigures);
+    let per_page_extracted = extract_all_pages(&mut raw_pages, &flags, &profile);
+    if telemetry_on {
+        metrics.record_span(&detect_fig_span.finish());
+        metrics.record_span(&dedup_span.finish());
+        metrics.record_span(&extract_span.finish());
+    }
+
+    // 4. Assemble ordered page blocks and collect figure regions for rendering
+    let (
+        mut all_blocks,
+        all_figures,
+        visual_bitboxes_deduplicated,
+        figures_detected,
+        figure_text_spans_suppressed,
+    ) = assemble_all_page_blocks(&raw_pages, per_page_extracted, &toc, &profile);
 
     // 5. Promote cross-page register headings and stitch multi-page `(continued)` tables
     promote_cross_page_register_headings(&mut all_blocks);
@@ -308,7 +382,9 @@ pub fn convert_pdf(config: &ConvertConfig) -> Result<ConversionBundle> {
     } else {
         0
     };
-    metrics.record_span(&stitch_span.finish());
+    if telemetry_on {
+        metrics.record_span(&stitch_span.finish());
+    }
 
     // 6. Compute bookmark-driven section shards and build section Markdown + TSV indexes
     tracker.set_stage(PipelineStage::BuildSections.as_str());
@@ -318,7 +394,9 @@ pub fn convert_pdf(config: &ConvertConfig) -> Result<ConversionBundle> {
     if !flags.is_enabled(FeatureFlag::HardwareXrefGraph) {
         indexes.xrefs.clear();
     }
-    metrics.record_span(&build_span.finish());
+    if telemetry_on {
+        metrics.record_span(&build_span.finish());
+    }
 
     // 7. Render cropped PNGs for detected figures
     tracker.set_stage(PipelineStage::RenderFigures.as_str());
@@ -328,7 +406,9 @@ pub fn convert_pdf(config: &ConvertConfig) -> Result<ConversionBundle> {
             tracker.capture_error(e);
             let _ = tracker.flush_if_configured();
         })?;
-    metrics.record_span(&render_span.finish());
+    if telemetry_on {
+        metrics.record_span(&render_span.finish());
+    }
 
     let elapsed_ms = start_ts.elapsed().as_millis();
     let mut sanity = compute_sanity_report(
@@ -355,6 +435,14 @@ pub fn convert_pdf(config: &ConvertConfig) -> Result<ConversionBundle> {
         profile_source.as_deref(),
         &candidate_bundle_dir,
     );
+    if cal_status == CalibrationStatus::NeedsCalibration {
+        sanity.sanity_score = sanity.sanity_score.saturating_sub(10);
+        for reason in &cal_reasons {
+            sanity
+                .warnings
+                .push(format!("Calibration needed: {reason}"));
+        }
+    }
     sanity.calibration_status = cal_status;
     sanity.vendor_signature = probe.vendor_signature.clone();
     sanity.profile_source = profile_source;
@@ -369,47 +457,59 @@ pub fn convert_pdf(config: &ConvertConfig) -> Result<ConversionBundle> {
             let _ = tracker.flush_if_configured();
         })?;
     let _ = save_calibration_probe(&bundle.bundle_dir, &probe);
-    if cal_status != CalibrationStatus::AgentCalibrated {
-        let _ = save_raw_ir(&bundle.bundle_dir, &uncleaned_ir);
+    let _ = save_raw_ir(&bundle.bundle_dir, &uncleaned_ir);
+    if telemetry_on {
+        metrics.record_span(&emit_span.finish());
+        metrics.inc_counter(
+            "chipdoc_pages_converted_total",
+            sanity.converted_pages as u64,
+        );
+        metrics.inc_counter(
+            "chipdoc_tables_extracted_total",
+            sanity.tables_extracted as u64,
+        );
+        metrics.inc_counter(
+            "chipdoc_registers_indexed_total",
+            sanity.registers_indexed as u64,
+        );
+        metrics.set_gauge("chipdoc_sanity_score", f64::from(sanity.sanity_score));
+        metrics.record_span(&root_span.finish());
+        let _ = metrics.export_if_configured();
     }
-    metrics.record_span(&emit_span.finish());
-    metrics.inc_counter(
-        "chipdoc_pages_converted_total",
-        sanity.converted_pages as u64,
-    );
-    metrics.inc_counter(
-        "chipdoc_tables_extracted_total",
-        sanity.tables_extracted as u64,
-    );
-    metrics.inc_counter(
-        "chipdoc_registers_indexed_total",
-        sanity.registers_indexed as u64,
-    );
-    metrics.set_gauge("chipdoc_sanity_score", f64::from(sanity.sanity_score));
-    metrics.record_span(&root_span.finish());
-    let _ = metrics.export_if_configured();
 
-    global_logger().info(
-        "chipdoc::convert",
-        &format!(
-            "Converted {} ({} pages, sanity={}/100) in {}ms",
-            metadata.doc_stem, sanity.converted_pages, sanity.sanity_score, sanity.elapsed_ms
-        ),
+    let msg = format!(
+        "Converted {} ({} pages, sanity={}/100) in {}ms",
+        metadata.doc_stem, sanity.converted_pages, sanity.sanity_score, sanity.elapsed_ms
     );
+    log::info!(target: "chipdoc::convert", "{msg}");
+    global_logger().info("chipdoc::convert", &msg);
 
     Ok(bundle)
 }
 
 /// Re-runs Stages 2-8 on a bundle in `<150ms` using `raw_ir.json` (skipping PDFium completely),
-/// persists `profile.json` and `.chipdoc/profiles/<vendor_sig>.json`, marks the bundle as
-/// `agent_calibrated`, and removes `raw_ir.json`.
+/// persists `profile.json` and `.chipdoc/profiles/<vendor_sig>.json`, and marks the bundle as
+/// `agent_calibrated`.
 pub fn calibrate_bundle(
     bundle_dir: &Path,
     profile: DocProfile,
     accept_defaults: bool,
 ) -> Result<ConversionBundle> {
+    calibrate_bundle_with_features(bundle_dir, profile, accept_defaults, None)
+}
+
+/// Re-runs Stages 2-8 on a bundle with explicit runtime feature flag overrides.
+pub fn calibrate_bundle_with_features(
+    bundle_dir: &Path,
+    mut profile: DocProfile,
+    accept_defaults: bool,
+    feature_overrides: Option<&str>,
+) -> Result<ConversionBundle> {
     let start_ts = Instant::now();
-    let flags = FeatureFlags::from_env_and_overrides(None);
+    let flags = FeatureFlags::from_env_and_overrides(feature_overrides);
+    if flags.is_enabled(FeatureFlag::StrictTableGrid) {
+        profile.layout.strict_table_grid = true;
+    }
 
     let ir_path = bundle_dir.join("raw_ir.json");
     if !ir_path.exists() {
@@ -430,6 +530,24 @@ pub fn calibrate_bundle(
                 }
             });
         save_profile_to_bundle_and_workspace(bundle_dir, &profile, &vendor_sig)?;
+
+        if !accept_defaults && has_custom_extraction_rules(&profile) {
+            if let Some(pdf_path) = locate_source_pdf(bundle_dir, &status.metadata.file_name) {
+                let output_root = bundle_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("output"))
+                    .to_path_buf();
+                let mut cfg = ConvertConfig::new(pdf_path, output_root);
+                cfg.force = true;
+                cfg.render_figures = false;
+                cfg.update_claudeignore = false;
+                cfg.feature_overrides = feature_overrides.map(ToString::to_string);
+                if let Ok(rebuilt) = convert_pdf(&cfg) {
+                    return Ok(rebuilt);
+                }
+            }
+        }
+
         status.sanity.calibration_status = CalibrationStatus::AgentCalibrated;
         status.sanity.vendor_signature = vendor_sig;
         status.sanity.profile_source = Some(if accept_defaults {
@@ -440,7 +558,6 @@ pub fn calibrate_bundle(
         status.sanity.calibration_reasons.clear();
         status.sanity.elapsed_ms = start_ts.elapsed().as_millis();
 
-        // Update aliases.tsv if custom aliases were provided
         let merged = crate::profile::merged_aliases(&profile);
         let mut aliases_tsv = String::from("alias\ttargets\n");
         for (alias, targets) in &merged {
@@ -480,46 +597,25 @@ pub fn calibrate_bundle(
 
     let clean_stats = clean_pages_with_profile(&mut raw_pages, &profile.layout);
     let per_page_extracted = extract_all_pages(&mut raw_pages, &flags, &profile);
-
-    let mut all_blocks: Vec<PageBlock> = Vec::new();
-    let mut visual_bitboxes_deduplicated = 0usize;
-    let mut figures_detected = 0usize;
-    let mut figure_text_spans_suppressed = 0usize;
-    let mut current_peripheral = String::from("SYS");
-
-    for (page, (tables, figures, bitboxes, fig_stats)) in raw_pages.iter().zip(per_page_extracted) {
-        visual_bitboxes_deduplicated += bitboxes;
-        figures_detected += fig_stats.figures_detected;
-        figure_text_spans_suppressed += fig_stats.spans_suppressed;
-
-        for entry in toc.iter().filter(|e| e.start_page == page.page_number) {
-            if entry.level <= 1 {
-                let inferred = infer_peripheral_name(&entry.title);
-                if inferred != "SYS" {
-                    current_peripheral = inferred;
-                }
-            } else if entry.level == 2 {
-                if let Some(inferred) = infer_peripheral_from_registers_heading(&entry.title) {
-                    current_peripheral = inferred;
-                }
-            }
-        }
-
-        let page_blocks = assemble_page_blocks_with_profile(
-            page,
-            tables,
-            figures,
-            &mut current_peripheral,
-            &profile,
-        );
-        all_blocks.extend(page_blocks);
-    }
+    let (
+        mut all_blocks,
+        _all_figures,
+        visual_bitboxes_deduplicated,
+        figures_detected,
+        figure_text_spans_suppressed,
+    ) = assemble_all_page_blocks(&raw_pages, per_page_extracted, &toc, &profile);
 
     promote_cross_page_register_headings(&mut all_blocks);
-    let multi_page_tables_stitched =
-        stitch_multipage_tables_with_profile(&mut all_blocks, &profile);
+    let multi_page_tables_stitched = if flags.is_enabled(FeatureFlag::MultipageTableStitching) {
+        stitch_multipage_tables_with_profile(&mut all_blocks, &profile)
+    } else {
+        0
+    };
     let shards = compute_section_shards_with_profile(&toc, metadata.total_pages, &profile.sharding);
-    let indexes = build_section_files_with_profile(&shards, &all_blocks, &metadata, &profile);
+    let mut indexes = build_section_files_with_profile(&shards, &all_blocks, &metadata, &profile);
+    if !flags.is_enabled(FeatureFlag::HardwareXrefGraph) {
+        indexes.xrefs.clear();
+    }
 
     let elapsed_ms = start_ts.elapsed().as_millis();
     let mut sanity = compute_sanity_report(
@@ -555,7 +651,15 @@ pub fn calibrate_bundle(
 
     let bundle = write_agent_bundle(&cfg, &metadata, &toc, &indexes, &sanity)?;
     save_profile_to_bundle_and_workspace(bundle_dir, &profile, &vendor_sig)?;
-    remove_raw_ir(bundle_dir);
+    log::info!(
+        target: "chipdoc::calibrate",
+        "Calibrated {} (vendor={}, registers={}, sanity={}/100) in {}ms",
+        metadata.doc_stem,
+        vendor_sig,
+        sanity.registers_indexed,
+        sanity.sanity_score,
+        sanity.elapsed_ms
+    );
 
     Ok(bundle)
 }

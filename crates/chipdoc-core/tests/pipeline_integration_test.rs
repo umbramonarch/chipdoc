@@ -699,6 +699,18 @@ fn test_full_multipage_pipeline_and_bundle_queries() {
         },
     )
     .expect("save raw_ir.json");
+    let accepted = chipdoc_core::calibrate_bundle(
+        bundle_dir,
+        chipdoc_core::profile::DocProfile::default(),
+        true,
+    )
+    .expect("calibrate_bundle accept_defaults");
+    assert_eq!(
+        accepted.sanity.calibration_status,
+        chipdoc_core::profile::CalibrationStatus::AgentCalibrated
+    );
+    assert!(bundle_dir.join("raw_ir.json").exists());
+
     let mut custom_profile = chipdoc_core::profile::DocProfile {
         vendor_signature: Some("synth_vendor".to_string()),
         ..Default::default()
@@ -707,12 +719,12 @@ fn test_full_multipage_pipeline_and_bundle_queries() {
         .aliases
         .insert("PORT_IO".to_string(), vec!["GPIO".to_string()]);
     let calibrated = chipdoc_core::calibrate_bundle(bundle_dir, custom_profile, false)
-        .expect("calibrate_bundle");
+        .expect("re-calibrate_bundle with custom profile");
     assert_eq!(
         calibrated.sanity.calibration_status,
         chipdoc_core::profile::CalibrationStatus::AgentCalibrated
     );
-    assert!(!bundle_dir.join("raw_ir.json").exists());
+    assert!(bundle_dir.join("raw_ir.json").exists());
     assert!(bundle_dir.join("profile.json").exists());
     assert!(workspace_dir
         .join(".chipdoc")
@@ -803,4 +815,49 @@ fn test_observability_and_feature_flags_integration() {
     assert!(unknown.is_empty());
     assert!(!flags.is_enabled(FeatureFlag::VisualBitboxDedup));
     assert!(flags.is_enabled(FeatureFlag::StrictTableGrid));
+
+    // 5. Regression checks for cleaner, registers, and claudeignore idempotency
+    assert_eq!(
+        chipdoc_core::cleaner::normalize_technical_text("V DDA and V DDIO1 and I DDA and V REF+"),
+        "VDDA and VDDIO1 and IDDA and VREF+"
+    );
+    assert!(chipdoc_core::cleaner::is_boilerplate_line("MS44733V2"));
+    assert!(chipdoc_core::cleaner::is_boilerplate_line("MSv40108V1"));
+    assert!(chipdoc_core::registers::is_valid_bit_spec("31:0"));
+    assert!(chipdoc_core::registers::is_valid_bit_spec("[15:8]"));
+    assert!(!chipdoc_core::registers::is_valid_bit_spec("Bits"));
+    assert!(!chipdoc_core::registers::is_valid_bit_spec("Description"));
+    assert!(!chipdoc_core::registers::is_valid_bit_spec("0x0"));
+    assert_eq!(
+        chipdoc_core::registers::extract_register_name_from_heading_or_caption(
+            "BUS_PRIORITY Register"
+        )
+        .as_deref(),
+        Some("BUS_PRIORITY")
+    );
+    assert_eq!(
+        chipdoc_core::registers::extract_register_name_from_heading_or_caption(
+            "Table 4.MPU_RASR Register"
+        )
+        .as_deref(),
+        Some("MPU_RASR")
+    );
+
+    let ci_dir = temp.path().join("claude_test_out");
+    fs::create_dir_all(&ci_dir).expect("create ci_dir");
+    let _ = chipdoc_core::emitter::ensure_claudeignore_entry(&ci_dir).expect("first claudeignore");
+    fs::write(
+        ci_dir.join(".claudeignore"),
+        "# chipdoc generated bundles (prevents prompt cache invalidation)\nold_entry/\n",
+    )
+    .expect("seed claudeignore");
+    let _ = chipdoc_core::emitter::ensure_claudeignore_entry(&ci_dir).expect("second claudeignore");
+    let ci_text = fs::read_to_string(ci_dir.join(".claudeignore")).expect("read .claudeignore");
+    assert_eq!(
+        ci_text
+            .lines()
+            .filter(|l| l.contains("# chipdoc generated bundles"))
+            .count(),
+        1
+    );
 }

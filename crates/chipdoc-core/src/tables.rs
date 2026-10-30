@@ -101,13 +101,33 @@ fn is_table_caption(text: &str) -> bool {
     }
 
     let low = rest.to_ascii_lowercase();
-    if low.ends_with("major update.")
+    if low.ends_with(';')
+        || low.ends_with("major update.")
         || low.ends_with("minor update.")
         || low.ends_with("updated.")
         || low.ends_with("added.")
         || low.ends_with("removed.")
     {
         return false;
+    }
+    if rest.contains(':') {
+        const REV_NOTES: &[&str] = &[
+            "removed",
+            "updated",
+            "added",
+            "modified",
+            "changed",
+            "replaced",
+            "deleted",
+            "corrected",
+            "renamed",
+            "clarified",
+            "major update",
+            "minor update",
+        ];
+        if REV_NOTES.iter().any(|kw| low.contains(kw)) {
+            return false;
+        }
     }
 
     true
@@ -230,50 +250,55 @@ fn detect_grid_table_regions_with_profile(
 
             // Check if there is an intervening table/figure caption, heading, register metadata,
             // bit-number header, callout header, or body prose line between prev_y and seg.y0.
-            let has_intervening_break = lines.iter().any(|l| {
-                if l.bbox.center_y() <= prev_y + 2.0 || l.bbox.center_y() >= seg.y0 - 2.0 {
-                    return false;
-                }
-                let t = l.text.trim();
-                if is_table_caption(&l.text)
-                    || is_figure_caption_line(t)
-                    || is_major_heading_line(l)
-                    || t.starts_with("Address offset")
-                    || t.starts_with("Address:")
-                    || t.starts_with("Offset:")
-                    || t.starts_with("Offset =")
-                    || t.starts_with("Reset value")
-                    || t.starts_with("Reset:")
-                    || t.starts_with("System reset value")
-                    || t.starts_with("Backup domain reset")
-                    || t.starts_with("CSR ")
-                    || is_prose_bitfield_line(t)
-                    || is_bit_number_header_line(t)
-                    || custom_offset_res.iter().any(|re| re.is_match(t))
-                {
-                    return true;
-                }
-                if !has_bridging_v_rule {
-                    if t == "Note"
-                        || t == "NOTE"
-                        || t.starts_with("Note:")
-                        || t.starts_with("NOTE:")
-                        || t == "CAUTION"
-                        || t == "WARNING"
+            let repeated_bf_header = last_cluster.len() >= 2
+                && !has_bridging_v_rule
+                && has_bitfield_header_band_below(lines, seg.y0, cluster_x0, cluster_x1);
+            let has_intervening_break = repeated_bf_header
+                || lines.iter().any(|l| {
+                    if l.bbox.center_y() <= prev_y + 2.0 || l.bbox.center_y() >= seg.y0 - 2.0 {
+                        return false;
+                    }
+                    let t = l.text.trim();
+                    let caption_break = is_table_caption(&l.text)
+                        && (!has_bridging_v_rule || l.bbox.x0 <= cluster_x0 + 40.0);
+                    if caption_break
+                        || is_figure_caption_line(t)
+                        || is_major_heading_line(l)
+                        || crate::registers::extract_register_name_from_heading_or_caption(t)
+                            .is_some()
+                        || t.starts_with("Address offset")
+                        || t.starts_with("Address:")
+                        || t.starts_with("Offset:")
+                        || t.starts_with("Offset =")
+                        || t.starts_with("Reset value")
+                        || t.starts_with("Reset:")
+                        || t.starts_with("System reset value")
+                        || t.starts_with("Backup domain reset")
+                        || t.starts_with("CSR ")
+                        || is_prose_bitfield_line(t)
+                        || is_bit_number_header_line(t)
+                        || custom_offset_res.iter().any(|re| re.is_match(t))
                     {
                         return true;
                     }
-                    if y_gap > 45.0
-                        && l.bbox.x0 <= cluster_x0 + 18.0
-                        && l.bbox.width() > cluster_width * 0.82
-                        && t.len() > 68
-                        && t.split_whitespace().count() >= 10
-                    {
-                        return true;
+                    if !has_bridging_v_rule {
+                        if matches!(t, "Note" | "NOTE" | "CAUTION" | "WARNING")
+                            || t.starts_with("Note:")
+                            || t.starts_with("NOTE:")
+                        {
+                            return true;
+                        }
+                        if y_gap > 16.0
+                            && l.bbox.x0 <= cluster_x0 + 25.0
+                            && l.bbox.width() > cluster_width * 0.48
+                            && t.len() > 45
+                            && t.split_whitespace().count() >= 7
+                        {
+                            return true;
+                        }
                     }
-                }
-                false
-            });
+                    false
+                });
 
             if y_gap <= max_y_gap && h_overlap >= 40.0 && !has_intervening_break {
                 last_cluster.push(seg);
@@ -356,6 +381,7 @@ fn detect_grid_table_regions_with_profile(
         // Find any "Table X-Y." caption immediately above `bbox.y0` (within 45 pt)
         let mut caption = None;
         let mut caption_bbox = None;
+        let mut fallback_heading = None;
         let mut preceded_by_figure_caption = false;
         for line in lines.iter().rev() {
             if line.bbox.y1 <= bbox.y0 + 8.0 && (bbox.y0 - line.bbox.y0) <= 95.0 {
@@ -370,8 +396,12 @@ fn detect_grid_table_regions_with_profile(
                     break;
                 }
                 if is_major_heading_line(line)
-                    || (lt.len() > 68 && lt.split_whitespace().count() >= 10)
+                    || crate::registers::extract_register_name_from_heading_or_caption(lt).is_some()
                 {
+                    fallback_heading = Some(lt.to_string());
+                    break;
+                }
+                if lt.len() > 68 && lt.split_whitespace().count() >= 10 {
                     break;
                 }
             }
@@ -410,6 +440,7 @@ fn detect_grid_table_regions_with_profile(
             if preceded_by_figure_caption || has_figure_caption_inside || has_figure_caption_below {
                 continue;
             }
+            caption = fallback_heading;
         }
 
         regions.push(CandidateTableRegion {
@@ -435,6 +466,53 @@ fn is_prose_bitfield_line(text: &str) -> bool {
     let re = RE_PROSE_BF
         .get_or_init(|| Regex::new(r"^Bits?\s+\d+(?:\s*[:\-]\s*\d+)?\b").expect("valid regex"));
     re.is_match(text.trim())
+}
+
+fn has_bitfield_header_band_below(
+    lines: &[TextLine],
+    y_top: f32,
+    cluster_x0: f32,
+    cluster_x1: f32,
+) -> bool {
+    let mut joined = String::new();
+    for l in lines {
+        let cy = l.bbox.center_y();
+        if cy >= y_top + 1.0
+            && cy <= y_top + 22.0
+            && l.bbox.x0 >= cluster_x0 - 8.0
+            && l.bbox.x1 <= cluster_x1 + 8.0
+        {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(l.text.trim());
+        }
+    }
+    let low = joined.to_ascii_lowercase();
+    (low.starts_with("bits ") || low.starts_with("bit "))
+        && (low.contains("name") || low.contains("field"))
+        && (low.contains("description") || low.contains("type") || low.contains("reset"))
+}
+
+fn looks_like_code_listing(lines: &[TextLine]) -> bool {
+    if lines.len() < 3 {
+        return false;
+    }
+    static RE_CODE_LINE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_CODE_LINE.get_or_init(|| {
+        Regex::new(
+            r"^(?:\d{1,4}\s+)?(?:#include|#define|int\b|void\b|char\b|uint\d+_t\b|int\d+_t\b|bool\b|static\b|const\b|struct\b|if\s*\(|for\s*\(|while\s*\(|switch\s*\(|return\b|//|/\*|\}|\{|[a-z_][a-z0-9_]*\s*\([^)]*\)\s*;)",
+        )
+        .expect("valid regex")
+    });
+    let code_lines = lines
+        .iter()
+        .filter(|l| {
+            let t = l.text.trim();
+            re.is_match(t) || t.ends_with(");") || t.ends_with(" {") || t == "}"
+        })
+        .count();
+    code_lines >= 2 && code_lines * 4 >= lines.len()
 }
 
 fn build_table_from_region(
@@ -512,71 +590,37 @@ fn build_table_from_region(
         if has_cad_marker {
             return None;
         }
+        if cand.v_rules.len() < 3 && looks_like_code_listing(&internal_lines) {
+            return None;
+        }
     }
 
+    let strict_grid = profile.layout.strict_table_grid;
+
     // Determine row intervals `[y_top, y_bottom]` from horizontal rules
-    let row_intervals = build_row_intervals(&cand.h_rules, &internal_lines);
+    let row_intervals = build_row_intervals(&cand.h_rules, &internal_lines, strict_grid);
     if row_intervals.len() < 2 {
         return None;
     }
 
     // Determine column intervals `[x_left, x_right]` from vertical rules + span alignment
-    let col_intervals =
-        build_column_intervals(&cand.bbox, &cand.v_rules, &table_spans, &row_intervals);
+    let col_intervals = build_column_intervals(
+        &cand.bbox,
+        &cand.v_rules,
+        &table_spans,
+        &row_intervals,
+        strict_grid,
+    );
     if col_intervals.len() < 2 {
         return None;
     }
 
-    let num_cols = col_intervals.len();
-    let mut raw_rows: Vec<Vec<String>> = Vec::with_capacity(row_intervals.len());
-
-    for &(ry0, ry1) in &row_intervals {
-        let row_spans: Vec<TextSpan> = table_spans
-            .iter()
-            .filter(|s| {
-                let cy = s.bbox.center_y();
-                cy >= ry0 - 1.5 && cy <= ry1 + 1.5
-            })
-            .cloned()
-            .collect();
-
-        if row_spans.is_empty() {
-            continue;
-        }
-
-        let mut col_buckets: Vec<Vec<TextSpan>> = vec![Vec::new(); num_cols];
-        for sp in row_spans {
-            let cx = sp.bbox.center_x();
-            let mut best_col: Option<(usize, f32)> = None;
-            for (c_idx, &(cx0, cx1)) in col_intervals.iter().enumerate() {
-                let overlap = (sp.bbox.x1.min(cx1) - sp.bbox.x0.max(cx0)).max(0.0);
-                let score = if overlap > 0.0 {
-                    overlap + if cx >= cx0 && cx <= cx1 { 1000.0 } else { 0.0 }
-                } else if cx >= cx0 - 2.0 && cx <= cx1 + 2.0 {
-                    0.1
-                } else {
-                    0.0
-                };
-                if score > 0.0 && best_col.is_none_or(|(_, best_s)| score > best_s) {
-                    best_col = Some((c_idx, score));
-                }
-            }
-            if let Some((c_idx, _)) = best_col {
-                col_buckets[c_idx].push(sp);
-            }
-        }
-
-        let mut row_cells = vec![String::new(); num_cols];
-        for (c_idx, bucket) in col_buckets.into_iter().enumerate() {
-            if !bucket.is_empty() {
-                row_cells[c_idx] = format_cell_text(&bucket);
-            }
-        }
-
-        if row_cells.iter().any(|c| !c.trim().is_empty()) {
-            raw_rows.push(row_cells);
-        }
-    }
+    let raw_rows = build_rows_with_vertical_merges(
+        &table_spans,
+        &row_intervals,
+        &col_intervals,
+        &page.grid_segments,
+    );
 
     if raw_rows.len() < 2 {
         return None;
@@ -610,6 +654,7 @@ fn build_table_from_region(
 
     // Drop completely empty columns
     drop_empty_columns(&mut headers, &mut body_rows);
+    infer_missing_spec_headers(&mut headers);
 
     if headers.len() < 2 || body_rows.is_empty() {
         return None;
@@ -726,7 +771,131 @@ pub(crate) fn is_bitbox_access_or_reserved_token(tok: &str, custom_tokens: &[Str
         }
 }
 
-fn build_row_intervals(h_rules: &[f32], lines: &[TextLine]) -> Vec<(f32, f32)> {
+fn build_rows_with_vertical_merges(
+    table_spans: &[TextSpan],
+    row_intervals: &[(f32, f32)],
+    col_intervals: &[(f32, f32)],
+    grid_segments: &[GridSegment],
+) -> Vec<Vec<String>> {
+    let num_rows = row_intervals.len();
+    let num_cols = col_intervals.len();
+    let mut col_spans: Vec<Vec<TextSpan>> = vec![Vec::new(); num_cols];
+    for sp in table_spans {
+        let cy = sp.bbox.center_y();
+        if cy < row_intervals[0].0 - 1.5 || cy > row_intervals[num_rows - 1].1 + 1.5 {
+            continue;
+        }
+        let cx = sp.bbox.center_x();
+        let mut best_col: Option<(usize, f32)> = None;
+        for (c_idx, &(cx0, cx1)) in col_intervals.iter().enumerate() {
+            let overlap = (sp.bbox.x1.min(cx1) - sp.bbox.x0.max(cx0)).max(0.0);
+            let score = if overlap > 0.0 {
+                overlap + if cx >= cx0 && cx <= cx1 { 1000.0 } else { 0.0 }
+            } else if cx >= cx0 - 2.0 && cx <= cx1 + 2.0 {
+                0.1
+            } else {
+                0.0
+            };
+            if score > 0.0 && best_col.is_none_or(|(_, best_s)| score > best_s) {
+                best_col = Some((c_idx, score));
+            }
+        }
+        if let Some((c_idx, _)) = best_col {
+            col_spans[c_idx].push(sp.clone());
+        }
+    }
+
+    let mut col_has_div = vec![vec![true; num_cols]; num_rows];
+    for r in 1..num_rows {
+        let y_div = (row_intervals[r - 1].1 + row_intervals[r].0) * 0.5;
+        let mut any_ruled = false;
+        let mut row_divs = vec![false; num_cols];
+        for (c, &(cx0, cx1)) in col_intervals.iter().enumerate() {
+            let min_cov = ((cx1 - cx0).max(1.0) * 0.35).min(12.0);
+            let has_seg = grid_segments.iter().any(|s| {
+                s.is_horizontal
+                    && (s.y0 - y_div).abs() <= 3.2
+                    && (s.x1.min(cx1) - s.x0.max(cx0)) >= min_cov
+            });
+            row_divs[c] = has_seg;
+            if has_seg {
+                any_ruled = true;
+            }
+        }
+        if any_ruled {
+            col_has_div[r] = row_divs;
+        }
+    }
+
+    let mut grid_cells = vec![vec![String::new(); num_cols]; num_rows];
+    for c in 0..num_cols {
+        let mut r_start = 0usize;
+        while r_start < num_rows {
+            let mut r_end = r_start;
+            while r_end + 1 < num_rows && !col_has_div[r_end + 1][c] {
+                r_end += 1;
+            }
+            let y_top = row_intervals[r_start].0;
+            let y_bot = row_intervals[r_end].1;
+            let span_rows = r_end - r_start + 1;
+            let bucket: Vec<TextSpan> = col_spans[c]
+                .iter()
+                .filter(|s| {
+                    let cy = s.bbox.center_y();
+                    cy >= y_top - 1.5 && cy <= y_bot + 1.5
+                })
+                .cloned()
+                .collect();
+
+            if !bucket.is_empty() {
+                let occupied_subrows = (r_start..=r_end)
+                    .filter(|&r| {
+                        let (ry0, ry1) = row_intervals[r];
+                        bucket.iter().any(|s| {
+                            let cy = s.bbox.center_y();
+                            cy >= ry0 - 1.0 && cy <= ry1 + 1.0
+                        })
+                    })
+                    .count();
+                if span_rows >= 4 && occupied_subrows == span_rows {
+                    for r in r_start..=r_end {
+                        let (ry0, ry1) = row_intervals[r];
+                        let sub: Vec<TextSpan> = bucket
+                            .iter()
+                            .filter(|s| {
+                                let cy = s.bbox.center_y();
+                                cy >= ry0 - 1.5 && cy <= ry1 + 1.5
+                            })
+                            .cloned()
+                            .collect();
+                        if !sub.is_empty() {
+                            grid_cells[r][c] = format_cell_text(&sub);
+                        }
+                    }
+                } else {
+                    let text = format_cell_text(&bucket);
+                    if !text.is_empty() {
+                        if span_rows > 1 && text.len() <= 65 {
+                            for cell in grid_cells.iter_mut().take(r_end + 1).skip(r_start) {
+                                cell[c].clone_from(&text);
+                            }
+                        } else {
+                            grid_cells[r_start][c] = text;
+                        }
+                    }
+                }
+            }
+            r_start = r_end + 1;
+        }
+    }
+
+    grid_cells
+        .into_iter()
+        .filter(|row| row.iter().any(|c| !c.trim().is_empty()))
+        .collect()
+}
+
+fn build_row_intervals(h_rules: &[f32], lines: &[TextLine], strict_grid: bool) -> Vec<(f32, f32)> {
     let mut intervals = Vec::new();
     for w in h_rules.windows(2) {
         let y0 = w[0];
@@ -738,7 +907,7 @@ fn build_row_intervals(h_rules: &[f32], lines: &[TextLine]) -> Vec<(f32, f32)> {
 
     // If a table only has top, header-bottom, and bottom rules (<= 3 intervals) but many text lines,
     // subdivide large intervals that don't have internal horizontal rules when every line starts at left edge.
-    if intervals.len() <= 2 && lines.len() >= 4 {
+    if !strict_grid && intervals.len() <= 2 && lines.len() >= 4 {
         let mut refined = Vec::new();
         for (y0, y1) in intervals {
             let band_lines: Vec<&TextLine> = lines
@@ -774,6 +943,7 @@ fn build_column_intervals(
     v_rules: &[f32],
     spans: &[TextSpan],
     row_intervals: &[(f32, f32)],
+    strict_grid: bool,
 ) -> Vec<(f32, f32)> {
     // Filter vertical rules to those inside or bounding the table
     let mut x_bounds: Vec<f32> = v_rules
@@ -795,6 +965,14 @@ fn build_column_intervals(
         x_bounds.push(table_bbox.x1);
     }
     x_bounds = dedup_coords(x_bounds, 6.0);
+
+    if strict_grid {
+        return x_bounds
+            .windows(2)
+            .filter(|w| (w[1] - w[0]) >= 10.0)
+            .map(|w| (w[0], w[1]))
+            .collect();
+    }
 
     // If vertical rules already divide the table into >= 3 columns, check whether any wide column
     // contains multiple distinct header/body columns without vertical lines.
@@ -1023,12 +1201,12 @@ fn should_join_without_space(prev: &str, next: &str) -> bool {
     if prev_trim.is_empty() || next_trim.is_empty() {
         return false;
     }
-    // Case 1: prev ends with '_' or '-' (e.g. "GEN_EVENT_" + "0" or "5V-" + "tol")
-    if prev_trim.ends_with('_') || prev_trim.ends_with('-') {
+    // Case 1: prev ends with '_' or '-', or next starts with '_' (e.g. "SPI0_CS3_CD" + "_MISO3")
+    if prev_trim.ends_with('_') || prev_trim.ends_with('-') || next_trim.starts_with('_') {
         return true;
     }
     // Case 2: prev is a single uppercase identifier token containing '_' (like "GEN_EVENT")
-    // and next is a short digit or uppercase suffix ("0", "1")
+    // or a package/pin code (like "DGS2" + "8" -> "DGS28") and next is a short suffix
     let prev_all_ident_chars = !prev_trim.contains(' ')
         && prev_trim
             .chars()
@@ -1040,6 +1218,11 @@ fn should_join_without_space(prev: &str, next: &str) -> bool {
 
     let prev_is_ident = prev_all_ident_chars && prev_trim.contains('_');
     let next_is_short_suffix = next_all_ident_chars && next_trim.len() <= 3;
+    let pkg_digit_wrap = prev_all_ident_chars
+        && prev_trim.len() >= 3
+        && prev_trim.chars().any(|c| c.is_ascii_uppercase())
+        && next_trim.len() <= 2
+        && next_trim.chars().all(|c| c.is_ascii_digit());
 
     // Case 3: long uppercase identifier wrapped across two lines inside a narrow column
     // (e.g. "FACTORYRESETCMDAC" + "CESS" -> "FACTORYRESETCMDACCESS")
@@ -1049,7 +1232,17 @@ fn should_join_without_space(prev: &str, next: &str) -> bool {
         && next_trim.len() <= 8
         && !next_trim.eq_ignore_ascii_case("RESERVED");
 
-    (prev_is_ident && next_is_short_suffix) || long_ident_wrap
+    // Case 4: parenthesized word wrapped right before closing ')' (e.g. "SDIO (standar" + "d)")
+    let paren_tail_wrap = prev_trim.contains('(')
+        && !prev_trim.ends_with(')')
+        && prev_trim.ends_with(|c: char| c.is_ascii_lowercase())
+        && next_trim.ends_with(')')
+        && next_trim.len() <= 4
+        && next_trim[..next_trim.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_lowercase());
+
+    (prev_is_ident && next_is_short_suffix) || pkg_digit_wrap || long_ident_wrap || paren_tail_wrap
 }
 
 fn is_enum_value_line(line: &str) -> bool {
@@ -1287,6 +1480,49 @@ fn drop_empty_columns(headers: &mut Vec<String>, rows: &mut [Vec<String>]) {
         } else if header_empty {
             headers[col] = format!("Col {}", col + 1);
         }
+    }
+}
+
+fn infer_missing_spec_headers(headers: &mut [String]) {
+    let lead_dummy = headers
+        .iter()
+        .enumerate()
+        .take_while(|(i, h)| h.as_str() == format!("Col {}", i + 1))
+        .count();
+    if !(1..=3).contains(&lead_dummy) || lead_dummy >= headers.len() {
+        return;
+    }
+    let tail_first = headers[lead_dummy].trim();
+    if matches!(tail_first, "31" | "15" | "7") && lead_dummy <= 2 {
+        if lead_dummy == 1 {
+            headers[0] = "Register".to_string();
+        } else {
+            headers[0] = "Offset".to_string();
+            headers[1] = "Register".to_string();
+        }
+        return;
+    }
+    let has_spec_tail = headers[lead_dummy..].iter().any(|h| {
+        matches!(
+            h.trim().to_ascii_uppercase().as_str(),
+            "MIN" | "TYP" | "NOM" | "MAX" | "VALUE" | "UNIT" | "UNITS"
+        )
+    });
+    if !has_spec_tail {
+        return;
+    }
+    match lead_dummy {
+        1 => headers[0] = "PARAMETER".to_string(),
+        2 => {
+            headers[0] = "SYMBOL".to_string();
+            headers[1] = "PARAMETER".to_string();
+        }
+        3 => {
+            headers[0] = "SYMBOL".to_string();
+            headers[1] = "PARAMETER".to_string();
+            headers[2] = "TEST CONDITIONS".to_string();
+        }
+        _ => {}
     }
 }
 

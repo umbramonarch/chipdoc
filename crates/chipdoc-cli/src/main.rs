@@ -9,7 +9,7 @@ use chipdoc_core::query::{
     query_registers_formatted, query_sections_formatted, query_tables_formatted_with_filter,
     query_xref_formatted, resolve_bundles, scan_workspace_status,
 };
-use chipdoc_core::{calibrate_bundle, convert_pdf, inspect_pdf};
+use chipdoc_core::{calibrate_bundle_with_features, convert_pdf, inspect_pdf};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
@@ -25,7 +25,7 @@ struct Cli {
     pdfium_dir: Option<PathBuf>,
 
     /// Runtime feature flag overrides (e.g. `+strict_table_grid,-visual_bitbox_dedup`)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, allow_hyphen_values = true)]
     features: Option<String>,
 
     /// Structured log output format (`compact`, `json`, or `kv`)
@@ -300,6 +300,9 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(ref fmt) = cli.log_format {
+        std::env::set_var("CHIPDOC_LOG_FORMAT", fmt);
+    }
     let logger = init_global_logger();
     let active_flags = FeatureFlags::from_env_and_overrides(cli.features.as_deref());
     let resolved_format = cli
@@ -381,6 +384,7 @@ fn main() -> Result<()> {
                 profile_json.as_deref(),
                 profile_file.as_deref(),
                 accept_defaults,
+                cli.features.as_deref(),
             )?;
         }
 
@@ -555,6 +559,7 @@ fn handle_calibrate(
     profile_json: Option<&str>,
     profile_file: Option<&Path>,
     accept_defaults: bool,
+    feature_overrides: Option<&str>,
 ) -> Result<()> {
     let resolved = resolve_bundles(bundle_arg)?;
     let bundle_dir = resolved
@@ -583,7 +588,8 @@ fn handle_calibrate(
         DocProfile::default()
     };
 
-    let updated = calibrate_bundle(bundle_dir, profile, accept_defaults)?;
+    let updated =
+        calibrate_bundle_with_features(bundle_dir, profile, accept_defaults, feature_overrides)?;
     println!(
         "[calibrated] {} ({} pp, {} regs / {} bitfields, {} tables, {} xrefs in {}ms)",
         updated.bundle_dir.display(),

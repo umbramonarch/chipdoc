@@ -90,12 +90,19 @@ pub fn detect_page_figures_with_options(
 
     let mut figures = Vec::new();
     let mut claimed_regions: Vec<BBox> = Vec::new();
+    let is_toc_or_lof_page = is_list_of_figures_or_toc_page(page, &lines);
+    if is_toc_or_lof_page {
+        return (figures, stats);
+    }
 
     for (line_idx, line) in lines.iter().enumerate() {
         if tables
             .iter()
             .any(|tb| tb.bbox.contains_center_of(&line.bbox, 3.0))
         {
+            continue;
+        }
+        if has_wrapped_toc_leader_below(page, &line.bbox) {
             continue;
         }
 
@@ -418,6 +425,41 @@ fn expand_region_with_diagram_labels(
         }
     }
     region
+}
+
+fn is_list_of_figures_or_toc_page(page: &RawPageData, lines: &[TextLine]) -> bool {
+    for l in lines.iter().take(6) {
+        let low = l.text.trim().to_ascii_lowercase();
+        if low == "list of figures"
+            || low == "list of tables"
+            || low == "contents"
+            || low == "table of contents"
+            || low.ends_with("list of figures")
+        {
+            return true;
+        }
+    }
+    let dot_leader_spans = page
+        .spans
+        .iter()
+        .filter(|sp| sp.text.contains(". . .") || sp.text.contains("...."))
+        .count();
+    if dot_leader_spans >= 4 {
+        return true;
+    }
+    let fig_caption_lines = lines
+        .iter()
+        .filter(|l| parse_valid_figure_caption(l).is_some())
+        .count();
+    fig_caption_lines >= 6 && page.image_bboxes.is_empty()
+}
+
+fn has_wrapped_toc_leader_below(page: &RawPageData, line_bbox: &BBox) -> bool {
+    page.spans.iter().any(|sp| {
+        (sp.text.contains(". . .") || sp.text.contains("...."))
+            && sp.bbox.y0 >= line_bbox.y0 - 2.0
+            && sp.bbox.y0 <= line_bbox.y1 + 20.0
+    })
 }
 
 fn parse_valid_figure_caption(line: &TextLine) -> Option<(String, String)> {

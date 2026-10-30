@@ -6,12 +6,13 @@ use crate::model::{
 use crate::profile::{merged_aliases, DocProfile};
 use crate::registers::{
     extract_bitfield_from_paragraph, extract_bitfields_from_table_with_profile,
-    extract_offset_and_reset_from_text, infer_peripheral_from_register_name,
+    extract_offset_and_reset_from_text, extract_register_name_from_heading_or_caption,
+    extract_register_summary_entries, infer_peripheral_from_register_name,
     infer_peripheral_from_registers_heading, infer_peripheral_name,
 };
 use crate::tables::render_table_markdown;
 use crate::xref::build_xref_graph;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -149,6 +150,9 @@ pub fn build_section_files_with_profile(
         let mut active_register = String::new();
         let mut active_offset = String::new();
         let mut active_reset = String::new();
+        let mut active_section_heading = shard.title.clone();
+        let (summary_offsets, summary_groups) = collect_section_register_summary(&shard_blocks);
+        let mut reg_first_offset: HashMap<(String, String), String> = HashMap::new();
 
         let mut shard_tables = 0usize;
         let mut shard_regs = 0usize;
@@ -173,27 +177,49 @@ pub fn build_section_files_with_profile(
                 PageBlock::Heading {
                     level, text, page, ..
                 } => {
+                    if let Some(reg_cand) = extract_register_name_from_heading_or_caption(text) {
+                        let periph = resolve_register_peripheral(
+                            &shard_peripheral,
+                            &active_peripheral,
+                            "",
+                            &reg_cand,
+                        );
+                        let off = summary_offsets
+                            .get(&reg_cand.to_ascii_uppercase())
+                            .cloned()
+                            .unwrap_or_else(|| "N/A".to_string());
+                        let eff_reg = disambiguate_register_name(
+                            &periph,
+                            &reg_cand,
+                            &off,
+                            &summary_groups,
+                            &mut reg_first_offset,
+                        );
+                        active_peripheral = periph.clone();
+                        active_register = eff_reg.clone();
+                        active_offset = off.clone();
+                        active_reset = "N/A".to_string();
+                        if seen_registers.insert(format!("{periph}.{eff_reg}@{off}")) {
+                            shard_regs += 1;
+                        }
+                        md_lines.push(format!(
+                            "### [{periph}.{eff_reg}] Offset: {off} | Reset: N/A (p. {page})"
+                        ));
+                        md_lines.push(String::new());
+                        continue;
+                    }
+
                     let hashes = "#".repeat((*level + 1).clamp(2, 6));
-                    // Clear active register context on any non-register section heading so bitfields
-                    // never bleed into an earlier register across subsection boundaries.
                     active_register.clear();
                     active_offset.clear();
                     active_reset.clear();
-                    if *level <= 2 {
-                        let inferred = infer_peripheral_name(text);
-                        if inferred != "SYS" {
-                            active_peripheral = inferred;
-                        }
-                    } else if *level == 3 {
-                        if let Some(inferred) = infer_peripheral_from_registers_heading(text) {
-                            if shard_peripheral == "SYS"
-                                || inferred.starts_with(shard_peripheral.as_str())
-                                || shard_peripheral.starts_with(inferred.as_str())
-                            {
-                                active_peripheral = inferred;
-                            }
-                        }
-                    }
+                    active_section_heading = text.clone();
+                    update_peripheral_from_heading(
+                        *level,
+                        text,
+                        &shard_peripheral,
+                        &mut active_peripheral,
+                    );
                     md_lines.push(format!("{hashes} {text} (p. {page})"));
                     md_lines.push(String::new());
                 }
@@ -206,31 +232,34 @@ pub fn build_section_files_with_profile(
                     page,
                     ..
                 } => {
-                    let reg_prefix = infer_peripheral_from_register_name(register);
-                    let periph = if shard_peripheral != "SYS"
-                        && reg_prefix.as_deref() == Some(shard_peripheral.as_str())
-                    {
-                        shard_peripheral.clone()
-                    } else if peripheral != "SYS" && !peripheral.is_empty() {
-                        if active_peripheral != "SYS"
-                            && active_peripheral.len() > peripheral.len()
-                            && active_peripheral.starts_with(peripheral.as_str())
-                        {
-                            active_peripheral.clone()
-                        } else {
-                            peripheral.clone()
-                        }
-                    } else if active_peripheral != "SYS" && !active_peripheral.is_empty() {
-                        active_peripheral.clone()
+                    let periph = resolve_register_peripheral(
+                        &shard_peripheral,
+                        &active_peripheral,
+                        peripheral,
+                        register,
+                    );
+                    let eff_off = if offset.is_empty() || offset == "N/A" {
+                        summary_offsets
+                            .get(&register.to_ascii_uppercase())
+                            .cloned()
+                            .unwrap_or_else(|| offset.clone())
                     } else {
-                        reg_prefix.unwrap_or_else(|| "SYS".to_string())
+                        offset.clone()
                     };
+                    let eff_reg = disambiguate_register_name(
+                        &periph,
+                        register,
+                        &eff_off,
+                        &summary_groups,
+                        &mut reg_first_offset,
+                    );
                     active_peripheral = periph.clone();
-                    active_register = register.clone();
-                    active_offset = offset.clone();
+                    active_register = eff_reg.clone();
+                    active_offset = eff_off.clone();
                     active_reset = reset.clone();
-                    seen_registers.insert(format!("{periph}.{register}"));
-                    shard_regs += 1;
+                    if seen_registers.insert(format!("{periph}.{eff_reg}@{eff_off}")) {
+                        shard_regs += 1;
+                    }
 
                     let sec_prefix = if section_num.is_empty() {
                         String::new()
@@ -238,7 +267,7 @@ pub fn build_section_files_with_profile(
                         format!("{section_num} ")
                     };
                     md_lines.push(format!(
-                        "### {sec_prefix}[{periph}.{register}] Offset: {offset} | Reset: {reset} (p. {page})"
+                        "### {sec_prefix}[{periph}.{eff_reg}] Offset: {eff_off} | Reset: {reset} (p. {page})"
                     ));
                     md_lines.push(String::new());
                 }
@@ -280,34 +309,83 @@ pub fn build_section_files_with_profile(
                     md_lines.push(String::new());
                 }
                 PageBlock::Table { table, .. } => {
+                    let mut indexed_table = table.clone();
+                    if indexed_table.caption.is_none() && !active_section_heading.is_empty() {
+                        indexed_table.caption =
+                            Some(format!("{} ({})", active_section_heading, indexed_table.id));
+                    }
+                    if let Some(cap_reg) = indexed_table
+                        .caption
+                        .as_deref()
+                        .and_then(extract_register_name_from_heading_or_caption)
+                    {
+                        if active_register.is_empty()
+                            || !active_register.eq_ignore_ascii_case(&cap_reg)
+                        {
+                            let periph = resolve_register_peripheral(
+                                &shard_peripheral,
+                                &active_peripheral,
+                                "",
+                                &cap_reg,
+                            );
+                            let off = summary_offsets
+                                .get(&cap_reg.to_ascii_uppercase())
+                                .cloned()
+                                .unwrap_or_else(|| "N/A".to_string());
+                            let eff_reg = disambiguate_register_name(
+                                &periph,
+                                &cap_reg,
+                                &off,
+                                &summary_groups,
+                                &mut reg_first_offset,
+                            );
+                            active_peripheral = periph.clone();
+                            active_register = eff_reg.clone();
+                            active_offset = off.clone();
+                            active_reset = "N/A".to_string();
+                            if seen_registers.insert(format!("{periph}.{eff_reg}@{off}")) {
+                                shard_regs += 1;
+                            }
+                            md_lines.push(format!(
+                                "### [{periph}.{eff_reg}] Offset: {off} | Reset: N/A (p. {})",
+                                indexed_table.page_start
+                            ));
+                            md_lines.push(String::new());
+                        }
+                    }
+
                     let table_start_line = md_lines.len() + 1;
-                    let rendered = render_table_markdown(table);
+                    let rendered = render_table_markdown(&indexed_table);
                     md_lines.extend(rendered);
                     md_lines.push(String::new());
 
-                    let mut indexed_table = table.clone();
                     indexed_table.section_file = file_rel_path.clone();
                     indexed_table.line_number = table_start_line;
 
                     // Extract bitfields if this is a register field description table
                     let reg_name = if !active_register.is_empty() {
-                        active_register.as_str()
+                        active_register.clone()
                     } else {
                         indexed_table
                             .caption
                             .as_deref()
                             .and_then(|c| c.split_whitespace().nth(2))
                             .unwrap_or("REG")
+                            .to_string()
+                    };
+                    let eff_offset = if active_offset.is_empty() {
+                        summary_offsets
+                            .get(&reg_name.to_ascii_uppercase())
+                            .map(String::as_str)
+                            .unwrap_or("N/A")
+                    } else {
+                        &active_offset
                     };
                     let bitfields = extract_bitfields_from_table_with_profile(
                         &indexed_table,
                         &active_peripheral,
-                        reg_name,
-                        if active_offset.is_empty() {
-                            "N/A"
-                        } else {
-                            &active_offset
-                        },
+                        &reg_name,
+                        eff_offset,
                         if active_reset.is_empty() {
                             "N/A"
                         } else {
@@ -317,6 +395,12 @@ pub fn build_section_files_with_profile(
                         table_start_line,
                         &profile.registers,
                     );
+                    if !bitfields.is_empty()
+                        && seen_registers
+                            .insert(format!("{}.{reg_name}@{eff_offset}", active_peripheral))
+                    {
+                        shard_regs += 1;
+                    }
                     indexes.registers.extend(bitfields);
                     indexes.tables.push(indexed_table);
                     shard_tables += 1;
@@ -369,6 +453,103 @@ pub fn build_section_files_with_profile(
     indexes.unique_registers_count = seen_registers.len();
     indexes.xrefs = build_xref_graph(&indexes);
     indexes
+}
+
+type SectionRegisterSummaryMap = (HashMap<String, String>, HashMap<(String, String), String>);
+
+fn collect_section_register_summary(shard_blocks: &[&PageBlock]) -> SectionRegisterSummaryMap {
+    let mut offsets: HashMap<String, String> = HashMap::new();
+    let mut groups: HashMap<(String, String), String> = HashMap::new();
+    for blk in shard_blocks {
+        if let PageBlock::Table { table, .. } = blk {
+            for entry in extract_register_summary_entries(table) {
+                let reg_up = entry.register_name.to_ascii_uppercase();
+                offsets
+                    .entry(reg_up.clone())
+                    .or_insert_with(|| entry.offset.clone());
+                if let Some(grp) = entry.group {
+                    groups.insert((reg_up, entry.offset.to_ascii_lowercase()), grp);
+                }
+            }
+        }
+    }
+    (offsets, groups)
+}
+
+fn update_peripheral_from_heading(
+    level: usize,
+    text: &str,
+    shard_peripheral: &str,
+    active_peripheral: &mut String,
+) {
+    if level <= 2 {
+        let inferred = infer_peripheral_name(text);
+        if inferred != "SYS" {
+            *active_peripheral = inferred;
+        }
+    } else if level == 3 {
+        if let Some(inferred) = infer_peripheral_from_registers_heading(text) {
+            if shard_peripheral == "SYS"
+                || inferred.starts_with(shard_peripheral)
+                || shard_peripheral.starts_with(inferred.as_str())
+            {
+                *active_peripheral = inferred;
+            }
+        }
+    }
+}
+
+fn resolve_register_peripheral(
+    shard_peripheral: &str,
+    active_peripheral: &str,
+    block_peripheral: &str,
+    register: &str,
+) -> String {
+    let reg_prefix = infer_peripheral_from_register_name(register);
+    if shard_peripheral != "SYS" && reg_prefix.as_deref() == Some(shard_peripheral) {
+        shard_peripheral.to_string()
+    } else if block_peripheral != "SYS" && !block_peripheral.is_empty() {
+        if active_peripheral != "SYS"
+            && active_peripheral.len() > block_peripheral.len()
+            && active_peripheral.starts_with(block_peripheral)
+        {
+            active_peripheral.to_string()
+        } else {
+            block_peripheral.to_string()
+        }
+    } else if active_peripheral != "SYS" && !active_peripheral.is_empty() {
+        active_peripheral.to_string()
+    } else if shard_peripheral != "SYS" {
+        shard_peripheral.to_string()
+    } else {
+        reg_prefix.unwrap_or_else(|| "SYS".to_string())
+    }
+}
+
+fn disambiguate_register_name(
+    periph: &str,
+    register: &str,
+    offset: &str,
+    summary_groups: &HashMap<(String, String), String>,
+    reg_first_offset: &mut HashMap<(String, String), String>,
+) -> String {
+    let reg_up = register.to_ascii_uppercase();
+    let off_low = offset.to_ascii_lowercase();
+    if let Some(group) = summary_groups.get(&(reg_up.clone(), off_low)) {
+        let grp_up = group.to_ascii_uppercase();
+        if !reg_up.starts_with(&grp_up) {
+            return format!("{group}_{register}");
+        }
+    }
+    let key = (periph.to_ascii_uppercase(), reg_up);
+    if let Some(first_off) = reg_first_offset.get(&key) {
+        if !offset.is_empty() && offset != "N/A" && !first_off.eq_ignore_ascii_case(offset) {
+            return format!("{register}_{offset}");
+        }
+    } else if !offset.is_empty() && offset != "N/A" {
+        reg_first_offset.insert(key, offset.to_string());
+    }
+    register.to_string()
 }
 
 fn find_shard_split_index_on_page(
@@ -869,7 +1050,11 @@ pub fn ensure_claudeignore_entry(output_root: &Path) -> Result<bool> {
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
-    updated.push_str("# chipdoc generated bundles (prevents prompt cache invalidation)\n");
+    const HEADER: &str = "# chipdoc generated bundles (prevents prompt cache invalidation)";
+    if !updated.lines().any(|l| l.trim() == HEADER) {
+        updated.push_str(HEADER);
+        updated.push('\n');
+    }
     updated.push_str(&entry);
     updated.push('\n');
     write_file(&claudeignore_path, &updated)?;

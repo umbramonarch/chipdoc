@@ -709,6 +709,139 @@ pub fn is_field_description_table_with_profile(
     resolve_bitfield_columns(table, reg_profile).is_some()
 }
 
+/// Validates that a cell in the `Bit` / `Bits` column represents an actual bit index or bit range
+/// (e.g. `31:0`, `15-8`, `0`, `[31:16]`, `31..0`, `23:16, 7:0`) and not a repeated header word
+/// (`Bits`), hex reset value (`0x0`), or prose description.
+pub fn is_valid_bit_spec(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 24 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("0x") || low.starts_with("0b") {
+        return false;
+    }
+    static RE_BIT_SPEC: OnceLock<Regex> = OnceLock::new();
+    let re = RE_BIT_SPEC.get_or_init(|| {
+        Regex::new(
+            r"^(?i:bits?\s+)?\[?\d{1,2}(?:\s*(?:[:\-–.]|\.\.)\s*\d{1,2})?\]?(?:\s*[,/]\s*\[?\d{1,2}(?:\s*(?:[:\-–.]|\.\.)\s*\d{1,2})?\]?)*$",
+        )
+        .expect("valid regex")
+    });
+    re.is_match(t)
+}
+
+/// Extracts a standalone register name from a heading or table caption of the form
+/// `<REG_NAME> Register` or `Table N. <REG_NAME> Register` (common in RP2040 and ARM TRMs).
+pub fn extract_register_name_from_heading_or_caption(text: &str) -> Option<String> {
+    static RE_REG_TITLE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_REG_TITLE.get_or_init(|| {
+        Regex::new(
+            r"^(?:Table\s+\d+(?:[-\.]\d+)*\s*[:\.]?\s*)?([A-Z][A-Z0-9_x]{1,31}(?:\[[A-Za-z0-9_]+\])?)\s+Register$",
+        )
+        .expect("valid regex")
+    });
+    let caps = re.captures(text.trim())?;
+    let cand = caps.get(1)?.as_str();
+    const REJECT: &[&str] = &[
+        "LIST",
+        "SUMMARY",
+        "GENERAL",
+        "PERIPHERAL",
+        "EXTERNAL",
+        "INTERNAL",
+        "SPECIAL",
+        "SHADOW",
+        "HARDWARE",
+        "SOFTWARE",
+    ];
+    if REJECT.iter().any(|w| cand.eq_ignore_ascii_case(w)) {
+        return None;
+    }
+    Some(cand.to_string())
+}
+
+/// Entry extracted from a section's Register Summary / List of Registers table.
+#[derive(Debug, Clone)]
+pub struct RegisterSummaryEntry {
+    pub register_name: String,
+    pub offset: String,
+    pub group: Option<String>,
+}
+
+/// Extracts `(register_name, offset, optional_group)` rows from a Register Summary table
+/// (`Offset | Name | ...` or `Offset | Acronym | Register Name | Group`).
+pub fn extract_register_summary_entries(table: &ExtractedTable) -> Vec<RegisterSummaryEntry> {
+    if table.headers.len() < 2 || is_field_description_table(table) {
+        return Vec::new();
+    }
+    let low: Vec<String> = table
+        .headers
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    let Some(off_col) = low
+        .iter()
+        .position(|h| h.contains("offset") || h == "address")
+    else {
+        return Vec::new();
+    };
+    let Some(name_col) = low.iter().enumerate().find_map(|(i, h)| {
+        (i != off_col
+            && (h.contains("acronym")
+                || h == "name"
+                || h.contains("register name")
+                || h == "register"
+                || h == "symbol"))
+            .then_some(i)
+    }) else {
+        return Vec::new();
+    };
+    let group_col = low
+        .iter()
+        .enumerate()
+        .find_map(|(i, h)| (i != off_col && i != name_col && h.contains("group")).then_some(i));
+
+    static RE_OFF_TOK: OnceLock<Regex> = OnceLock::new();
+    let re_off = RE_OFF_TOK
+        .get_or_init(|| Regex::new(r"\b(0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h)\b").expect("valid regex"));
+    static RE_REG_TOK: OnceLock<Regex> = OnceLock::new();
+    let re_reg = RE_REG_TOK.get_or_init(|| {
+        Regex::new(r"^([A-Z][A-Za-z0-9_x]{1,31}(?:\[[A-Za-z0-9_]+\])?)\b").expect("valid regex")
+    });
+
+    let mut entries = Vec::new();
+    for row in &table.rows {
+        let Some(raw_off) = row.get(off_col) else {
+            continue;
+        };
+        let Some(raw_name) = row.get(name_col) else {
+            continue;
+        };
+        let Some(off_m) = re_off.captures(raw_off.trim()).and_then(|c| c.get(1)) else {
+            continue;
+        };
+        let Some(reg_m) = re_reg.captures(raw_name.trim()).and_then(|c| c.get(1)) else {
+            continue;
+        };
+        let group = group_col
+            .and_then(|gc| row.get(gc))
+            .map(|g| g.trim())
+            .filter(|g| {
+                !g.is_empty()
+                    && *g != "-"
+                    && g.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .map(ToString::to_string);
+        entries.push(RegisterSummaryEntry {
+            register_name: reg_m.as_str().to_string(),
+            offset: off_m.as_str().to_string(),
+            group,
+        });
+    }
+    entries
+}
+
 /// Builds a compact 1-line bit-map summary from a `Field Descriptions` table:
 /// e.g. ``> **Bit Map**: `[31:4] RESERVED (R/W, 0h)` | `[3:0] CHANID (R/W, 0h)` ``
 pub fn build_bitmap_summary_from_table(table: &ExtractedTable) -> Option<String> {
@@ -741,7 +874,7 @@ pub fn build_bitmap_summary_from_table_with_profile(
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("-");
-            if !bits.is_empty() && !field.is_empty() {
+            if is_valid_bit_spec(bits) && !field.is_empty() {
                 parts.push(format!("`[{}] {} ({}, {})`", bits, field, access, reset));
             }
         }
@@ -827,7 +960,13 @@ pub fn extract_bitfields_from_table_with_profile(
             })
             .unwrap_or_default();
 
-        if bits.is_empty() || field_name.is_empty() {
+        if !is_valid_bit_spec(&bits)
+            || field_name.is_empty()
+            || field_name.eq_ignore_ascii_case("name")
+            || field_name.eq_ignore_ascii_case("field")
+            || field_name.eq_ignore_ascii_case("bit")
+            || field_name.eq_ignore_ascii_case("bits")
+        {
             continue;
         }
 

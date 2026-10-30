@@ -442,7 +442,10 @@ impl StructuredLogger {
         let format = LogFormat::from_env();
         let emit_stderr = match std::env::var("CHIPDOC_LOG_STDERR") {
             Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
-            Err(_) => false,
+            Err(_) => {
+                std::env::var_os("CHIPDOC_LOG").is_some()
+                    || std::env::var_os("CHIPDOC_LOG_FORMAT").is_some()
+            }
         };
         Self {
             min_level,

@@ -87,6 +87,8 @@ pub struct LayoutProfile {
     pub boilerplate_literals: Vec<String>,
     #[serde(default)]
     pub nav_column_headers: Vec<String>,
+    #[serde(default)]
+    pub strict_table_grid: bool,
 }
 
 /// Register heading, offset/reset line, bitfield table schema, and bit-box overrides.
@@ -602,7 +604,6 @@ pub fn evaluate_calibration(
         let lines = assemble_text_lines(&page.spans, 2.5);
         for line in &lines {
             let t = line.text.trim();
-            let low = t.to_ascii_lowercase();
             if sample_margin_lines.len() < 4
                 && (line.bbox.y1 <= page.height * 0.12 || line.bbox.y0 >= page.height * 0.88)
                 && t.len() >= 4
@@ -612,25 +613,14 @@ pub fn evaluate_calibration(
                     sample_margin_lines.push(entry);
                 }
             }
-            if sample_register_candidates.len() < 6
-                && (low.contains("offset")
-                    || low.contains("reset")
-                    || (low.contains("register") && t.len() <= 90))
-            {
-                let entry = format!("p.{}: {}", page.page_number, t);
-                if !sample_register_candidates.contains(&entry) {
-                    sample_register_candidates.push(entry);
-                }
-            }
         }
     }
 
-    let has_register_clues = !sample_register_candidates.is_empty()
-        || !unindexed_bitfield_tables.is_empty()
-        || indexes
-            .sections
-            .iter()
-            .any(|s| s.title.to_ascii_lowercase().contains("register"));
+    collect_register_candidate_samples(raw_pages, indexes, &mut sample_register_candidates);
+    let _ = toc;
+
+    let has_register_clues =
+        !sample_register_candidates.is_empty() || !unindexed_bitfield_tables.is_empty();
 
     if indexes.unique_registers_count == 0 && has_register_clues {
         reasons.push(
@@ -692,6 +682,89 @@ pub fn evaluate_calibration(
     };
 
     (status, reasons, probe)
+}
+
+fn is_structural_register_clue_line(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 110 || t.contains(". . .") || t.contains("...") {
+        return false;
+    }
+    static RE_CLUE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE_CLUE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?x)
+            ^(?i:(?:Address(?:\s+offset)?|Offset)\s*[:=]\s*(?:0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h))
+            | (?i:\(\s*Offset\s*[:=]\s*(?:0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h))
+            | ^(?i:(?:(?:System|Backup\s+domain|RTC\s+domain|POR)\s+)?Reset\s+value\s*[:=]\s*(?:0x|0b|[0-9A-Fa-f]+h))
+            | ^\d+(?:\.\d+){1,5}\s+[A-Z][^\n]{2,80}\b(?:register|Register)\b
+            | ^[A-Z][A-Z0-9_]{2,28}\s+Register$
+            ",
+        )
+        .expect("valid regex")
+    });
+    re.is_match(t)
+}
+
+fn collect_register_candidate_samples(
+    raw_pages: &[RawPageData],
+    indexes: &BundleIndexes,
+    out: &mut Vec<String>,
+) {
+    let mut priority_pages = BTreeSet::new();
+    for tb in &indexes.tables {
+        let low_h: Vec<String> = tb.headers.iter().map(|h| h.to_ascii_lowercase()).collect();
+        if low_h.iter().any(|h| h.contains("bit"))
+            && low_h
+                .iter()
+                .any(|h| h.contains("field") || h.contains("name") || h.contains("symbol"))
+        {
+            priority_pages.insert(tb.page_start);
+        }
+    }
+    for sec in &indexes.sections {
+        if sec.title.to_ascii_lowercase().contains("register") {
+            for p in sec.start_page..=sec.end_page.min(sec.start_page + 4) {
+                priority_pages.insert(p);
+            }
+        }
+    }
+
+    let mut ordered_pages: Vec<&RawPageData> = raw_pages
+        .iter()
+        .filter(|p| priority_pages.contains(&p.page_number))
+        .collect();
+    ordered_pages.extend(
+        raw_pages
+            .iter()
+            .filter(|p| !priority_pages.contains(&p.page_number))
+            .take(40),
+    );
+
+    for page in ordered_pages {
+        if out.len() >= 6 {
+            break;
+        }
+        let lines = assemble_text_lines(&page.spans, 2.5);
+        let dot_leaders = lines
+            .iter()
+            .filter(|l| l.text.contains(". . .") || l.text.contains("..."))
+            .count();
+        if dot_leaders >= 4 {
+            continue;
+        }
+        for line in &lines {
+            let t = line.text.trim();
+            if is_structural_register_clue_line(t) {
+                let entry = format!("p.{}: {}", page.page_number, t);
+                if !out.contains(&entry) {
+                    out.push(entry);
+                    if out.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
