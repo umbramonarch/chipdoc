@@ -18,6 +18,9 @@ pub enum ChipdocError {
     #[error("Invalid page range expression '{0}'")]
     InvalidPageRange(String),
 
+    #[error("Invalid search regex '{pattern}': {message}")]
+    InvalidRegex { pattern: String, message: String },
+
     #[error("I/O error at '{path}': {source}")]
     Io {
         path: PathBuf,

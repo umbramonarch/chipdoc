@@ -71,13 +71,41 @@ pub fn inspect_pdf(
     page_filter: Option<&[usize]>,
     pdfium_lib_dir: Option<&Path>,
 ) -> Result<PdfInspection> {
-    let pdfium = bind_pdfium(pdfium_lib_dir)?;
-    let (_doc, metadata, toc, raw_pages) = load_pdf_document(&pdfium, input_pdf, page_filter)?;
+    let flags = FeatureFlags::from_env_and_overrides(None);
+    let telemetry_on = flags.is_enabled(FeatureFlag::StructuredTelemetry);
+    let trace_ctx = TraceContext::from_env();
+    let root_span = TraceSpan::start_with_context("inspect_pdf", trace_ctx.clone());
+    let mut metrics = MetricsRegistry::new();
+    let mut tracker = ErrorTracker::from_env();
+    tracker.set_trace_id(&trace_ctx.trace_id);
+    tracker.set_source_file(input_pdf.display().to_string());
+    tracker.set_stage(PipelineStage::PdfLoad.as_str());
+
+    let load_span = root_span.start_stage(PipelineStage::PdfLoad);
+    let pdfium = bind_pdfium(pdfium_lib_dir).inspect_err(|e| {
+        tracker.capture_error(e);
+        let _ = tracker.flush_if_configured();
+    })?;
+    let (_doc, metadata, toc, raw_pages) = load_pdf_document(&pdfium, input_pdf, page_filter)
+        .inspect_err(|e| {
+            tracker.capture_error(e);
+            let _ = tracker.flush_if_configured();
+        })?;
+    if telemetry_on {
+        metrics.record_span(&load_span.finish());
+    }
 
     let total_spans = raw_pages.iter().map(|p| p.spans.len()).sum();
     let total_grid_segments = raw_pages.iter().map(|p| p.grid_segments.len()).sum();
     let total_graphics = raw_pages.iter().map(|p| p.graphic_bboxes.len()).sum();
     let total_images = raw_pages.iter().map(|p| p.image_bboxes.len()).sum();
+
+    if telemetry_on {
+        metrics.set_gauge("chipdoc_total_pages", metadata.total_pages as f64);
+        metrics.set_gauge("chipdoc_converted_pages", metadata.converted_pages as f64);
+        metrics.record_span(&root_span.finish());
+        let _ = metrics.export_if_configured();
+    }
 
     Ok(PdfInspection {
         metadata,
@@ -498,6 +526,89 @@ pub fn calibrate_bundle(
     calibrate_bundle_with_features(bundle_dir, profile, accept_defaults, None)
 }
 
+fn calibrate_bundle_without_raw_ir(
+    bundle_dir: &Path,
+    profile: &DocProfile,
+    accept_defaults: bool,
+    feature_overrides: Option<&str>,
+    start_ts: Instant,
+) -> Result<ConversionBundle> {
+    let Some(mut status) = load_bundle_status(bundle_dir) else {
+        return Err(crate::error::ChipdocError::BundleNotFound(
+            bundle_dir.to_path_buf(),
+        ));
+    };
+    let vendor_sig = profile
+        .vendor_signature
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if status.sanity.vendor_signature.is_empty() {
+                "generic_pdf".to_string()
+            } else {
+                status.sanity.vendor_signature.clone()
+            }
+        });
+    save_profile_to_bundle_and_workspace(bundle_dir, profile, &vendor_sig)?;
+
+    if !accept_defaults && has_custom_extraction_rules(profile) {
+        if let Some(pdf_path) = locate_source_pdf(bundle_dir, &status.metadata.file_name) {
+            let output_root = bundle_dir
+                .parent()
+                .unwrap_or_else(|| Path::new("output"))
+                .to_path_buf();
+            let mut cfg = ConvertConfig::new(pdf_path, output_root);
+            cfg.force = true;
+            cfg.render_figures = false;
+            cfg.update_claudeignore = false;
+            cfg.feature_overrides = feature_overrides.map(ToString::to_string);
+            if let Ok(rebuilt) = convert_pdf(&cfg) {
+                return Ok(rebuilt);
+            }
+        }
+    }
+
+    status.sanity.calibration_status = CalibrationStatus::AgentCalibrated;
+    status.sanity.vendor_signature = vendor_sig;
+    status.sanity.profile_source = Some(if accept_defaults {
+        "agent:accepted_defaults".to_string()
+    } else {
+        "agent:profile.json".to_string()
+    });
+    status.sanity.calibration_reasons.clear();
+    status.sanity.elapsed_ms = start_ts.elapsed().as_millis();
+
+    let merged = crate::profile::merged_aliases(profile);
+    let mut aliases_tsv = String::from("alias\ttargets\n");
+    for (alias, targets) in &merged {
+        aliases_tsv.push_str(&format!("{alias}\t{}\n", targets.join(",")));
+    }
+    let _ = std::fs::write(bundle_dir.join("index").join("aliases.tsv"), aliases_tsv);
+
+    let meta_json = serde_json::to_string_pretty(&serde_json::json!({
+        "metadata": &status.metadata,
+        "sanity": &status.sanity,
+    }))?;
+    std::fs::write(bundle_dir.join("meta.json"), meta_json.as_bytes()).map_err(|source| {
+        crate::error::ChipdocError::Io {
+            path: bundle_dir.join("meta.json"),
+            source,
+        }
+    })?;
+    if let Some(mut probe) = crate::profile::load_calibration_probe(bundle_dir) {
+        probe.status = CalibrationStatus::AgentCalibrated;
+        probe.reasons.clear();
+        let _ = save_calibration_probe(bundle_dir, &probe);
+    }
+    Ok(ConversionBundle {
+        bundle_dir: bundle_dir.to_path_buf(),
+        index_md_path: bundle_dir.join("INDEX.md"),
+        single_md_path: None,
+        metadata: status.metadata,
+        sanity: status.sanity,
+    })
+}
+
 /// Re-runs Stages 2-8 on a bundle with explicit runtime feature flag overrides.
 pub fn calibrate_bundle_with_features(
     bundle_dir: &Path,
@@ -507,96 +618,65 @@ pub fn calibrate_bundle_with_features(
 ) -> Result<ConversionBundle> {
     let start_ts = Instant::now();
     let flags = FeatureFlags::from_env_and_overrides(feature_overrides);
+    let telemetry_on = flags.is_enabled(FeatureFlag::StructuredTelemetry);
+    let trace_ctx = TraceContext::from_env();
+    let root_span = TraceSpan::start_with_context("calibrate_bundle", trace_ctx.clone());
+    let mut metrics = MetricsRegistry::new();
+    let mut tracker = ErrorTracker::from_env();
+    tracker.set_trace_id(&trace_ctx.trace_id);
+    tracker.set_source_file(bundle_dir.display().to_string());
     if flags.is_enabled(FeatureFlag::StrictTableGrid) {
         profile.layout.strict_table_grid = true;
     }
 
     let ir_path = bundle_dir.join("raw_ir.json");
     if !ir_path.exists() {
-        let Some(mut status) = load_bundle_status(bundle_dir) else {
-            return Err(crate::error::ChipdocError::BundleNotFound(
-                bundle_dir.to_path_buf(),
-            ));
-        };
-        let vendor_sig = profile
-            .vendor_signature
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if status.sanity.vendor_signature.is_empty() {
-                    "generic_pdf".to_string()
-                } else {
-                    status.sanity.vendor_signature.clone()
-                }
-            });
-        save_profile_to_bundle_and_workspace(bundle_dir, &profile, &vendor_sig)?;
-
-        if !accept_defaults && has_custom_extraction_rules(&profile) {
-            if let Some(pdf_path) = locate_source_pdf(bundle_dir, &status.metadata.file_name) {
-                let output_root = bundle_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("output"))
-                    .to_path_buf();
-                let mut cfg = ConvertConfig::new(pdf_path, output_root);
-                cfg.force = true;
-                cfg.render_figures = false;
-                cfg.update_claudeignore = false;
-                cfg.feature_overrides = feature_overrides.map(ToString::to_string);
-                if let Ok(rebuilt) = convert_pdf(&cfg) {
-                    return Ok(rebuilt);
-                }
-            }
-        }
-
-        status.sanity.calibration_status = CalibrationStatus::AgentCalibrated;
-        status.sanity.vendor_signature = vendor_sig;
-        status.sanity.profile_source = Some(if accept_defaults {
-            "agent:accepted_defaults".to_string()
-        } else {
-            "agent:profile.json".to_string()
-        });
-        status.sanity.calibration_reasons.clear();
-        status.sanity.elapsed_ms = start_ts.elapsed().as_millis();
-
-        let merged = crate::profile::merged_aliases(&profile);
-        let mut aliases_tsv = String::from("alias\ttargets\n");
-        for (alias, targets) in &merged {
-            aliases_tsv.push_str(&format!("{alias}\t{}\n", targets.join(",")));
-        }
-        let _ = std::fs::write(bundle_dir.join("index").join("aliases.tsv"), aliases_tsv);
-
-        let meta_json = serde_json::to_string_pretty(&serde_json::json!({
-            "metadata": &status.metadata,
-            "sanity": &status.sanity,
-        }))?;
-        std::fs::write(bundle_dir.join("meta.json"), meta_json.as_bytes()).map_err(|source| {
-            crate::error::ChipdocError::Io {
-                path: bundle_dir.join("meta.json"),
-                source,
-            }
+        let res = calibrate_bundle_without_raw_ir(
+            bundle_dir,
+            &profile,
+            accept_defaults,
+            feature_overrides,
+            start_ts,
+        )
+        .inspect_err(|e| {
+            tracker.capture_error(e);
+            let _ = tracker.flush_if_configured();
         })?;
-        return Ok(ConversionBundle {
-            bundle_dir: bundle_dir.to_path_buf(),
-            index_md_path: bundle_dir.join("INDEX.md"),
-            single_md_path: None,
-            metadata: status.metadata,
-            sanity: status.sanity,
-        });
+        if telemetry_on {
+            metrics.set_gauge("chipdoc_sanity_score", res.sanity.sanity_score as f64);
+            metrics.record_span(&root_span.finish());
+            let _ = metrics.export_if_configured();
+        }
+        return Ok(res);
     }
 
     let CachedRawIr {
         metadata,
         toc,
         mut raw_pages,
-    } = load_raw_ir(bundle_dir)?;
+    } = load_raw_ir(bundle_dir).inspect_err(|e| {
+        tracker.capture_error(e);
+        let _ = tracker.flush_if_configured();
+    })?;
     let vendor_sig = profile
         .vendor_signature
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| infer_vendor_signature(&metadata, &raw_pages));
 
+    tracker.set_stage(PipelineStage::CleanPages.as_str());
+    let clean_span = root_span.start_stage(PipelineStage::CleanPages);
     let clean_stats = clean_pages_with_profile(&mut raw_pages, &profile.layout);
+    if telemetry_on {
+        metrics.record_span(&clean_span.finish());
+    }
+
+    tracker.set_stage(PipelineStage::ExtractTables.as_str());
+    let extract_span = root_span.start_stage(PipelineStage::ExtractTables);
     let per_page_extracted = extract_all_pages(&mut raw_pages, &flags, &profile);
+    if telemetry_on {
+        metrics.record_span(&extract_span.finish());
+    }
     let (
         mut all_blocks,
         _all_figures,
@@ -649,8 +729,27 @@ pub fn calibrate_bundle_with_features(
     cfg.render_figures = false;
     cfg.update_claudeignore = false;
 
-    let bundle = write_agent_bundle(&cfg, &metadata, &toc, &indexes, &sanity)?;
-    save_profile_to_bundle_and_workspace(bundle_dir, &profile, &vendor_sig)?;
+    tracker.set_stage(PipelineStage::EmitBundle.as_str());
+    let emit_span = root_span.start_stage(PipelineStage::EmitBundle);
+    let bundle = write_agent_bundle(&cfg, &metadata, &toc, &indexes, &sanity).inspect_err(|e| {
+        tracker.capture_error(e);
+        let _ = tracker.flush_if_configured();
+    })?;
+    save_profile_to_bundle_and_workspace(bundle_dir, &profile, &vendor_sig).inspect_err(|e| {
+        tracker.capture_error(e);
+        let _ = tracker.flush_if_configured();
+    })?;
+    if let Some(mut probe) = crate::profile::load_calibration_probe(bundle_dir) {
+        probe.status = CalibrationStatus::AgentCalibrated;
+        probe.reasons.clear();
+        let _ = save_calibration_probe(bundle_dir, &probe);
+    }
+    if telemetry_on {
+        metrics.record_span(&emit_span.finish());
+        metrics.set_gauge("chipdoc_sanity_score", sanity.sanity_score as f64);
+        metrics.record_span(&root_span.finish());
+        let _ = metrics.export_if_configured();
+    }
     log::info!(
         target: "chipdoc::calibrate",
         "Calibrated {} (vendor={}, registers={}, sanity={}/100) in {}ms",

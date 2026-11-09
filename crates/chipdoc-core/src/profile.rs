@@ -179,8 +179,15 @@ impl CalibrationProbe {
     /// Formats a compact (~800 tokens max) diagnostic summary with a ready-to-run `chipdoc calibrate` command.
     pub fn format_compact(&self) -> String {
         let mut out = String::new();
+        let status_tag = match self.status {
+            CalibrationStatus::NeedsCalibration | CalibrationStatus::Uncalibrated => {
+                "CALIBRATION NEEDED"
+            }
+            CalibrationStatus::AutoVerified => "AUTO-VERIFIED",
+            CalibrationStatus::AgentCalibrated => "CALIBRATED",
+        };
         out.push_str(&format!(
-            "[CALIBRATION NEEDED] Bundle `{}` (vendor_sig=`{}`)\n",
+            "[{status_tag}] Bundle `{}` (vendor_sig=`{}`)\n",
             self.bundle_dir, self.vendor_signature
         ));
         for reason in &self.reasons {
@@ -215,10 +222,17 @@ impl CalibrationProbe {
                 self.sample_margin_lines.join(" || ")
             ));
         }
-        out.push_str(&format!(
-            "  => Run ONCE to calibrate (<150ms from cached IR, never asked again):\n     {}\n     (or `chipdoc calibrate {} --accept-defaults` if current extraction is sufficient)\n",
-            self.suggested_cli_command, self.bundle_dir
-        ));
+        if self.status == CalibrationStatus::NeedsCalibration {
+            out.push_str(&format!(
+                "  => Run ONCE to calibrate (<150ms from cached IR, never asked again):\n     {}\n     (or `chipdoc calibrate {} --accept-defaults` if current extraction is sufficient)\n",
+                self.suggested_cli_command, self.bundle_dir
+            ));
+        } else {
+            out.push_str(&format!(
+                "  => Bundle is already verified ({status_tag}). Optional re-calibration (<150ms from cached IR):\n     {}\n",
+                self.suggested_cli_command
+            ));
+        }
         out
     }
 }
@@ -343,11 +357,26 @@ pub fn infer_vendor_signature(meta: &DocMetadata, raw_pages: &[RawPageData]) -> 
 }
 
 fn workspace_profiles_dir_from_output_root(output_root: &Path) -> PathBuf {
-    let ws_root = output_root
+    let default_parent = output_root
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    ws_root.join(".chipdoc").join("profiles")
+    let mut curr = Some(default_parent);
+    while let Some(dir) = curr {
+        let check = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if check.join(".git").exists()
+            || check.join("Cargo.toml").exists()
+            || check.join(".chipdoc").exists()
+        {
+            return check.join(".chipdoc").join("profiles");
+        }
+        curr = dir.parent().filter(|p| !p.as_os_str().is_empty());
+    }
+    default_parent.join(".chipdoc").join("profiles")
 }
 
 /// Discovers an existing `DocProfile` from `<output_root>/<doc_stem>/profile.json`
@@ -378,7 +407,8 @@ pub fn discover_profile_for_document(
     (DocProfile::default(), None)
 }
 
-/// Saves `DocProfile` to both `<bundle_dir>/profile.json` and `<workspace>/.chipdoc/profiles/<vendor_sig>.json`.
+/// Saves `DocProfile` to `<bundle_dir>/profile.json` and, when non-default rules or aliases are present,
+/// to `<workspace>/.chipdoc/profiles/<vendor_sig>.json`.
 pub fn save_profile_to_bundle_and_workspace(
     bundle_dir: &Path,
     profile: &DocProfile,
@@ -396,7 +426,12 @@ pub fn save_profile_to_bundle_and_workspace(
         source,
     })?;
 
-    if !vendor_sig.is_empty() && vendor_sig != "generic_pdf" {
+    let has_non_default_content = prof.layout != LayoutProfile::default()
+        || prof.registers != RegisterProfile::default()
+        || prof.sharding != ShardingProfile::default()
+        || !prof.aliases.is_empty();
+
+    if has_non_default_content && !vendor_sig.is_empty() && vendor_sig != "generic_pdf" {
         if let Some(output_root) = bundle_dir.parent() {
             let profiles_dir = workspace_profiles_dir_from_output_root(output_root);
             let _ = fs::create_dir_all(&profiles_dir);
@@ -794,5 +829,27 @@ mod tests {
         let i2c_targets = merged.get("I2C").expect("I2C alias");
         assert_eq!(i2c_targets[0], "TWIM");
         assert_eq!(i2c_targets[1], "TWIS");
+    }
+
+    #[test]
+    fn test_calibration_probe_banner_status_tags() {
+        let mut probe = CalibrationProbe {
+            doc_stem: "stm32".to_string(),
+            status: CalibrationStatus::AutoVerified,
+            vendor_signature: "stm".to_string(),
+            bundle_dir: "output/stm32".to_string(),
+            reasons: Vec::new(),
+            sample_register_candidates: Vec::new(),
+            unindexed_bitfield_tables: Vec::new(),
+            sample_table_headers: Vec::new(),
+            sample_margin_lines: Vec::new(),
+            detected_peripherals: Vec::new(),
+            suggested_cli_command: "chipdoc calibrate output/stm32 --accept-defaults".to_string(),
+        };
+        assert!(probe.format_compact().starts_with("[AUTO-VERIFIED]"));
+        probe.status = CalibrationStatus::AgentCalibrated;
+        assert!(probe.format_compact().starts_with("[CALIBRATED]"));
+        probe.status = CalibrationStatus::NeedsCalibration;
+        assert!(probe.format_compact().starts_with("[CALIBRATION NEEDED]"));
     }
 }

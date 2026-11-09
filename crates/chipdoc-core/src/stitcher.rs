@@ -99,6 +99,8 @@ pub fn assemble_page_blocks_with_profile(
         let low_trim = trimmed.to_ascii_lowercase();
         let is_bitfield_or_meta_line = trimmed.starts_with("Bits ")
             || trimmed.starts_with("Bit ")
+            || trimmed.starts_with("- Bit")
+            || trimmed.starts_with("• Bit")
             || low_trim.starts_with("address offset:")
             || low_trim.starts_with("address:")
             || low_trim.starts_with("offset:")
@@ -217,13 +219,35 @@ fn classify_heading_with_profile(
             "mhz", "khz", "hz", "ma", "ua", "na", "mv", "kv", "ns", "us", "ms", "kb", "mb", "bit",
             "bits", "pin", "pins",
         ];
-        let first_word = rest
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let first_word = words.first().copied().unwrap_or("").to_ascii_lowercase();
         if unit_words.contains(&first_word.as_str()) {
             return None;
+        }
+
+        // Reject chapter mini-TOC lines whose dot-leader was stripped (leaving a trailing page number at the right margin)
+        if words.len() >= 2
+            && words
+                .last()
+                .is_some_and(|w| w.len() <= 4 && w.chars().all(|c| c.is_ascii_digit()))
+        {
+            let expected_max_w = (t.len() as f32) * line.font_size.max(9.0) * 0.85 + 45.0;
+            let prev_w = words[words.len() - 2].to_ascii_lowercase();
+            let after_toc_word = matches!(
+                prev_w.as_str(),
+                "overview"
+                    | "registers"
+                    | "operation"
+                    | "introduction"
+                    | "summary"
+                    | "architecture"
+                    | "description"
+                    | "features"
+                    | "configuration"
+            ) && words.last().is_some_and(|w| w.len() >= 2);
+            if (line.bbox.x1 >= 460.0 && line.bbox.width() > expected_max_w) || after_toc_word {
+                return None;
+            }
         }
 
         if line.is_bold || line.font_size >= 10.5 {
@@ -231,6 +255,12 @@ fn classify_heading_with_profile(
             let level = (dot_count + 1).clamp(1, 5);
             return Some((level, t.to_string()));
         }
+    }
+
+    if (line.is_bold || line.font_size >= 10.0)
+        && crate::registers::extract_register_name_from_heading_or_caption(t).is_some()
+    {
+        return Some((3, t.to_string()));
     }
 
     if line.is_bold && line.font_size >= 13.5 && t.len() <= 85 {

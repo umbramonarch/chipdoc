@@ -175,16 +175,21 @@ pub fn parse_register_heading_with_profile(
     }
 
     static RE_PAREN_REG_HEADING: OnceLock<Regex> = OnceLock::new();
+    static RE_AVR_DASH_HEADING: OnceLock<Regex> = OnceLock::new();
     static RE_SEC_NUM_PREFIX: OnceLock<Regex> = OnceLock::new();
     static RE_WRAPPED_PAREN_REG: OnceLock<Regex> = OnceLock::new();
     static RE_UNNUM_PAREN_REG: OnceLock<Regex> = OnceLock::new();
     static RE_NUM_NO_PAREN_REG: OnceLock<Regex> = OnceLock::new();
-    static RE_ADDR_OFFSET: OnceLock<Regex> = OnceLock::new();
-    static RE_RESET_VAL: OnceLock<Regex> = OnceLock::new();
 
     let re_head = RE_PAREN_REG_HEADING.get_or_init(|| {
         Regex::new(
             r"^(\d+(?:\.\d+){1,5})\s+.+?\(\s*([A-Z][A-Za-z0-9_x]{1,28}(?:\s+[A-Za-z0-9_x]{1,20})?)\s*\)(?:\s*(?:\([^)]*\)|\[[^\]]*\]))*\s*$",
+        )
+        .expect("valid regex")
+    });
+    let re_avr_dash = RE_AVR_DASH_HEADING.get_or_init(|| {
+        Regex::new(
+            r"^(?:(\d+(?:\.\d+){1,5})\s+)?([A-Z][A-Z0-9_x]{1,18})(?:\s+and\s+[A-Z][A-Z0-9_x]{1,18})?\s*[\-\u{2013}\u{2014}]\s*.*?\bRegisters?\b",
         )
         .expect("valid regex")
     });
@@ -208,18 +213,6 @@ pub fn parse_register_heading_with_profile(
         )
         .expect("valid regex")
     });
-    let re_off = RE_ADDR_OFFSET.get_or_init(|| {
-        Regex::new(
-            r"(?i)^(?:Address(?:\s+offset)?|Offset)\s*[:=]\s*(0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h|n\s*\*\s*\d+(?:\s*\+\s*\d+)?)",
-        )
-        .expect("valid regex")
-    });
-    let re_rst = RE_RESET_VAL.get_or_init(|| {
-        Regex::new(
-            r"(?i)^(?:(?:System|Backup\s+domain|RTC\s+domain|VDD\s+domain|VCORE\s+domain|Power[-\s]on(?:\s+reset)?(?:\s*\(POR\))?|POR)\s+)?(?:Reset(?:\s+value)?|POR|Read\s+only)\s*[:=]\s*(0x[0-9A-Fa-fXx]+(?:\s+[0-9A-Fa-fXx]{2,4})*|0b[01Xx]+(?:\s+[01Xx]{4})*|[0-9A-Fa-fXx]+h)",
-        )
-        .expect("valid regex")
-    });
 
     let custom_off_res: Vec<Regex> = reg_profile
         .offset_line_regexes
@@ -232,6 +225,7 @@ pub fn parse_register_heading_with_profile(
         .filter_map(|p| Regex::new(p).ok())
         .collect();
 
+    let mut is_avr_style_heading = false;
     let (section_num, register_name, lines_consumed, bbox, max_offset_lookahead) =
         if let Some((sec, reg)) = custom_candidate {
             (sec, reg, 1usize, line.bbox, 30usize)
@@ -239,6 +233,14 @@ pub fn parse_register_heading_with_profile(
             let sec = caps.get(1)?.as_str().to_string();
             let reg = normalize_captured_register_mnemonic(caps.get(2)?.as_str())?;
             (sec, reg, 1usize, line.bbox, 30usize)
+        } else if let Some(acaps) = re_avr_dash.captures(trimmed) {
+            is_avr_style_heading = true;
+            let sec = acaps
+                .get(1)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            let reg = acaps.get(2)?.as_str().trim().to_string();
+            (sec, reg, 1usize, line.bbox, 16usize)
         } else if let Some(sec_caps) = re_sec_prefix.captures(trimmed) {
             let mut matched_wrapped = None;
             if idx + 1 < lines.len() {
@@ -270,13 +272,17 @@ pub fn parse_register_heading_with_profile(
             } else {
                 return None;
             }
-        } else if line.is_bold || line.font_size >= 10.5 {
-            let ucaps = re_unnum_paren.captures(trimmed)?;
-            let reg = normalize_captured_register_mnemonic(ucaps.get(1)?.as_str())?;
-            if !reg.contains('_') {
-                return None;
+        } else if line.is_bold || line.font_size >= 10.0 {
+            if let Some(reg) = extract_register_name_from_heading_or_caption(trimmed) {
+                (String::new(), reg, 1usize, line.bbox, 12usize)
+            } else {
+                let ucaps = re_unnum_paren.captures(trimmed)?;
+                let reg = normalize_captured_register_mnemonic(ucaps.get(1)?.as_str())?;
+                if !reg.contains('_') {
+                    return None;
+                }
+                (String::new(), reg, 1usize, line.bbox, 8usize)
             }
-            (String::new(), reg, 1usize, line.bbox, 8usize)
         } else {
             return None;
         };
@@ -285,6 +291,7 @@ pub fn parse_register_heading_with_profile(
     let end = (start_look + 35).min(lines.len());
     let mut found_offset: Option<String> = None;
     let mut found_reset: Option<String> = None;
+    let mut saw_avr_bitfield_clue = false;
 
     for (step, next_line) in lines[start_look..end].iter().enumerate() {
         if found_offset.is_none() && step >= max_offset_lookahead {
@@ -293,47 +300,52 @@ pub fn parse_register_heading_with_profile(
         let t = next_line.text.trim();
         let is_heading_style = next_line.is_bold || next_line.font_size >= 10.5;
         if re_head.is_match(t)
+            || re_avr_dash.is_match(t)
             || (is_heading_style && !t.ends_with('.') && re_sec_prefix.is_match(t))
             || (is_heading_style && re_unnum_paren.is_match(t))
         {
             break;
         }
+        if is_avr_style_heading
+            && (crate::tables::is_bit_number_header_line(t)
+                || t.contains("Read/Write")
+                || t.starts_with("- Bit")
+                || t.starts_with("• Bit"))
+        {
+            saw_avr_bitfield_clue = true;
+        }
+        let (line_off, line_rst) = extract_offset_and_reset_from_text(t);
         if found_offset.is_none() {
-            if let Some(oc) = re_off.captures(t) {
-                found_offset = oc.get(1).map(|m| m.as_str().replace(' ', ""));
-            } else {
-                for cre in &custom_off_res {
-                    if let Some(oc) = cre.captures(t) {
-                        found_offset = oc
-                            .get(1)
+            found_offset = line_off.or_else(|| {
+                custom_off_res.iter().find_map(|cre| {
+                    cre.captures(t).and_then(|oc| {
+                        oc.get(1)
                             .or_else(|| oc.get(0))
-                            .map(|m| m.as_str().replace(' ', ""));
-                        break;
-                    }
-                }
-            }
+                            .map(|m| m.as_str().replace(' ', ""))
+                    })
+                })
+            });
         }
         if found_reset.is_none() {
-            if let Some(rc) = re_rst.captures(t) {
-                found_reset = rc.get(1).map(|m| m.as_str().replace(' ', ""));
-            } else {
-                for cre in &custom_rst_res {
-                    if let Some(rc) = cre.captures(t) {
-                        found_reset = rc
-                            .get(1)
+            found_reset = line_rst.or_else(|| {
+                custom_rst_res.iter().find_map(|cre| {
+                    cre.captures(t).and_then(|rc| {
+                        rc.get(1)
                             .or_else(|| oc_first(&rc))
-                            .map(|m| m.as_str().replace(' ', ""));
-                        break;
-                    }
-                }
-            }
+                            .map(|m| m.as_str().replace(' ', ""))
+                    })
+                })
+            });
         }
         if found_offset.is_some() && found_reset.is_some() {
             break;
         }
     }
 
-    let offset = found_offset?;
+    let offset = found_offset.or_else(|| {
+        (is_avr_style_heading && (saw_avr_bitfield_clue || found_reset.is_some()))
+            .then(|| "N/A".to_string())
+    })?;
     let reset = found_reset.unwrap_or_else(|| "N/A".to_string());
 
     Some(ParsedRegisterHeading {
@@ -373,10 +385,17 @@ fn normalize_captured_register_mnemonic(raw: &str) -> Option<String> {
 /// so cross-page register headings (where `Address offset:` sits on the next page) can be promoted.
 pub fn parse_register_heading_candidate_text(text: &str) -> Option<(String, String)> {
     static RE_CAND_HEAD: OnceLock<Regex> = OnceLock::new();
+    static RE_CAND_AVR: OnceLock<Regex> = OnceLock::new();
     static RE_CAND_UNNUM: OnceLock<Regex> = OnceLock::new();
     let re_head = RE_CAND_HEAD.get_or_init(|| {
         Regex::new(
             r"^(\d+(?:\.\d+){1,5})\s+.+?\(\s*([A-Z][A-Za-z0-9_x]{1,28}(?:\s+[A-Za-z0-9_x]{1,20})?)\s*\)(?:\s*(?:\([^)]*\)|\[[^\]]*\]))*\s*$",
+        )
+        .expect("valid regex")
+    });
+    let re_avr = RE_CAND_AVR.get_or_init(|| {
+        Regex::new(
+            r"^(?:(\d+(?:\.\d+){1,5})\s+)?([A-Z][A-Z0-9_x]{1,18})(?:\s+and\s+[A-Z][A-Z0-9_x]{1,18})?\s*[\-\u{2013}\u{2014}]\s*.*?\bRegisters?\b",
         )
         .expect("valid regex")
     });
@@ -392,6 +411,17 @@ pub fn parse_register_heading_candidate_text(text: &str) -> Option<(String, Stri
         let reg = normalize_captured_register_mnemonic(caps.get(2)?.as_str())?;
         return Some((sec, reg));
     }
+    if let Some(caps) = re_avr.captures(t) {
+        let sec = caps
+            .get(1)
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default();
+        let reg = caps.get(2)?.as_str().trim().to_string();
+        return Some((sec, reg));
+    }
+    if let Some(reg) = extract_register_name_from_heading_or_caption(t) {
+        return Some((String::new(), reg));
+    }
     if let Some(caps) = re_unnum.captures(t) {
         let reg = normalize_captured_register_mnemonic(caps.get(1)?.as_str())?;
         if reg.contains('_') {
@@ -404,10 +434,18 @@ pub fn parse_register_heading_candidate_text(text: &str) -> Option<(String, Stri
 /// Scans a paragraph's text for `Address offset:` and `Reset value:` metadata.
 pub fn extract_offset_and_reset_from_text(text: &str) -> (Option<String>, Option<String>) {
     static RE_OFF_SCAN: OnceLock<Regex> = OnceLock::new();
+    static RE_AVR_OFF_SCAN: OnceLock<Regex> = OnceLock::new();
     static RE_RST_SCAN: OnceLock<Regex> = OnceLock::new();
+    static RE_AVR_INIT_SCAN: OnceLock<Regex> = OnceLock::new();
     let re_off = RE_OFF_SCAN.get_or_init(|| {
         Regex::new(
             r"(?i)\b(?:Address(?:\s+offset)?|Offset)\s*[:=]\s*(0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h|n\s*\*\s*\d+(?:\s*\+\s*\d+)?)",
+        )
+        .expect("valid regex")
+    });
+    let re_avr_off = RE_AVR_OFF_SCAN.get_or_init(|| {
+        Regex::new(
+            r"^\s*(0x[0-9A-Fa-f]{2,4})\s*(?:\(\s*0x[0-9A-Fa-f]{2,4}\s*\)|\s+(?:[A-Z0-9_]+\s+){2,}[A-Z0-9_]+)",
         )
         .expect("valid regex")
     });
@@ -417,15 +455,31 @@ pub fn extract_offset_and_reset_from_text(text: &str) -> (Option<String>, Option
         )
         .expect("valid regex")
     });
+    let re_avr_init = RE_AVR_INIT_SCAN.get_or_init(|| {
+        Regex::new(r"(?i)\bInitial\s+Value\s+([01](?:\s+[01]){7})\b").expect("valid regex")
+    });
 
     let offset = re_off
         .captures(text)
+        .or_else(|| re_avr_off.captures(text))
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().replace(' ', ""));
     let reset = re_rst
         .captures(text)
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().replace(' ', ""));
+        .map(|m| m.as_str().replace(' ', ""))
+        .or_else(|| {
+            let caps = re_avr_init.captures(text)?;
+            let bits_str: String = caps
+                .get(1)?
+                .as_str()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            u8::from_str_radix(&bits_str, 2)
+                .ok()
+                .map(|v| format!("0x{v:02X}"))
+        });
     (offset, reset)
 }
 
@@ -482,16 +536,16 @@ pub fn suppress_visual_register_bitboxes_with_profile(
     static RE_FOOTNOTE_TOK: OnceLock<Regex> = OnceLock::new();
 
     let re_bits = RE_BIT_ROW.get_or_init(|| {
-        // Matches lines of consecutive bit numbers like "63 62 61 60...", "31 30 29 28...", "15 14 13 12...", or ascending "0 1 2 3 4 5 6 7"
+        // Matches lines of consecutive bit numbers like "63 62 61 60...", "31 30 29 28...", "Bit 7 6 5 4 3 2 1 0", or ascending "0 1 2 3 4 5 6 7"
         Regex::new(
-            r"^(?:63\s+62\s+61\s+60|47\s+46\s+45\s+44|31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4|0\s+1\s+2\s+3(?:\s+4\s+5\s+6\s+7)?|8\s+9\s+10\s+11|16\s+17\s+18\s+19)\b",
+            r"^(?:(?i:bits?)\s+)?(?:63\s+62\s+61\s+60|47\s+46\s+45\s+44|31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4(?:\s+3\s+2\s+1\s+0)?|0\s+1\s+2\s+3(?:\s+4\s+5\s+6\s+7)?|8\s+9\s+10\s+11|16\s+17\s+18\s+19)\b",
         )
         .expect("valid regex")
     });
     let re_access = RE_ACCESS_ROW.get_or_init(|| {
         // Matches lines made of access-reset tokens like "R/W-0h", "WARL", "W1C", "RO", "RW", "0h"
         Regex::new(
-            r"^(?:(?:R/W|RO|WO|RW1C|RW1S|W1C|W1S|WARL|WLRL|WPRI|WK|RC|RS|RW|HS|HC|R|W|K)(?:-[0-9A-Fa-fXx]*h?)?|[0-9A-Fa-fXx]+h)\s*(?:(?:R/W|RO|WO|RW1C|RW1S|W1C|W1S|WARL|WLRL|WPRI|WK|RC|RS|RW|HS|HC|R|W|K)(?:-[0-9A-Fa-fXx]*h?)?|[0-9A-Fa-fXx]+h|\s)*$",
+            r"^(?:(?i:read/write)\s+)?(?:(?:R/W|RO|WO|RW1C|RW1S|W1C|W1S|WARL|WLRL|WPRI|WK|RC|RS|RW|HS|HC|R|W|K)(?:-[0-9A-Fa-fXx]*h?)?|[0-9A-Fa-fXx]+h)\s*(?:(?:R/W|RO|WO|RW1C|RW1S|W1C|W1S|WARL|WLRL|WPRI|WK|RC|RS|RW|HS|HC|R|W|K)(?:-[0-9A-Fa-fXx]*h?)?|[0-9A-Fa-fXx]+h|\s)*$",
         )
         .expect("valid regex")
     });
@@ -519,8 +573,11 @@ pub fn suppress_visual_register_bitboxes_with_profile(
                 let t = lines[j].text.trim();
                 if t.starts_with("Table ")
                     || t.starts_with("Bit Field Type Reset")
-                    || t.starts_with("Bits ")
-                    || t.starts_with("Bit ")
+                    || ((t.starts_with("Bits ")
+                        || t.starts_with("Bit ")
+                        || t.starts_with("- Bit")
+                        || t.starts_with("• Bit"))
+                        && !re_bits.is_match(t))
                     || (lines[j].bbox.y0 - region.y1) > 95.0
                 {
                     break;
@@ -532,9 +589,11 @@ pub fn suppress_visual_register_bitboxes_with_profile(
                         && tb.bbox.y0 >= lines[j].bbox.y0 - 2.0
                         && (tb.bbox.y0 - region.y0) <= 260.0
                 });
+                let is_avr_init = t.starts_with("Initial Value") || t.starts_with("Read/Write");
                 let is_bit_line = above_field_table
                     || re_bits.is_match(t)
                     || re_access.is_match(t)
+                    || is_avr_init
                     || t.starts_with("LEGEND:")
                     || t.split_whitespace().all(|tok| {
                         tok == "RESERVED"
@@ -591,7 +650,8 @@ pub fn suppress_visual_register_bitboxes_with_profile(
 }
 
 /// Resolves the column mapping for a Register Field Descriptions table (supporting 3-column,
-/// 4/5-column standard, reordered `Field | Bits | ...`, and explicit `BitfieldColumnMap` profiles).
+/// 4/5-column standard, 4-column `Bits | Description | Type | Reset` inline field schema,
+/// reordered `Field | Bits | ...`, and explicit `BitfieldColumnMap` profiles).
 pub fn resolve_bitfield_columns(
     table: &ExtractedTable,
     reg_profile: &RegisterProfile,
@@ -617,7 +677,7 @@ pub fn resolve_bitfield_columns(
         .iter()
         .take(3)
         .position(|h| h.contains("bit") || h.contains("bits"))?;
-    let field_col = low
+    let explicit_field_col = low
         .iter()
         .take(3)
         .enumerate()
@@ -625,9 +685,10 @@ pub fn resolve_bitfield_columns(
             idx != bits_col
                 && (h.contains("field") || h.contains("name") || h == "symbol" || h == "id")
         })
-        .map(|(idx, _)| idx)?;
+        .map(|(idx, _)| idx);
 
     if n == 3 {
+        let field_col = explicit_field_col?;
         let h2 = &low[2];
         if bits_col < 2
             && field_col < 2
@@ -650,7 +711,7 @@ pub fn resolve_bitfield_columns(
         .enumerate()
         .find(|&(idx, h)| {
             idx != bits_col
-                && idx != field_col
+                && Some(idx) != explicit_field_col
                 && (h.contains("type")
                     || h.contains("access")
                     || h.contains("r/w")
@@ -658,32 +719,38 @@ pub fn resolve_bitfield_columns(
                     || h.contains("mode"))
         })
         .map(|(idx, _)| idx)
-        .or(Some(2));
+        .or_else(|| explicit_field_col.map(|_| 2));
 
     let reset_col = low
         .iter()
         .enumerate()
         .find(|&(idx, h)| {
             idx != bits_col
-                && idx != field_col
+                && Some(idx) != explicit_field_col
                 && Some(idx) != access_col
                 && (h.contains("reset") || h.contains("default") || h.contains("init"))
         })
         .map(|(idx, _)| idx)
-        .or(Some(3));
+        .or_else(|| explicit_field_col.map(|_| 3));
 
     let desc_col = low
         .iter()
         .enumerate()
         .find(|&(idx, h)| {
             idx != bits_col
-                && idx != field_col
+                && Some(idx) != explicit_field_col
                 && Some(idx) != access_col
                 && Some(idx) != reset_col
                 && (h.contains("desc") || h.contains("function"))
         })
-        .map(|(idx, _)| idx)
-        .unwrap_or_else(|| n.saturating_sub(1));
+        .map(|(idx, _)| idx);
+
+    let (field_col, desc_col) = match (explicit_field_col, desc_col) {
+        (Some(fc), Some(dc)) => (fc, dc),
+        (Some(fc), None) => (fc, n.saturating_sub(1)),
+        (None, Some(dc)) if access_col.is_some() || reset_col.is_some() => (dc, dc),
+        _ => return None,
+    };
 
     Some(BitfieldColumnMap {
         bits_col,
@@ -731,18 +798,21 @@ pub fn is_valid_bit_spec(s: &str) -> bool {
     re.is_match(t)
 }
 
-/// Extracts a standalone register name from a heading or table caption of the form
-/// `<REG_NAME> Register` or `Table N. <REG_NAME> Register` (common in RP2040 and ARM TRMs).
-pub fn extract_register_name_from_heading_or_caption(text: &str) -> Option<String> {
+/// Extracts an optional peripheral prefix and register name from a heading or table caption
+/// such as `M0PLUS: MPU_RASR Register`, `BUS_PRIORITY Register`, or `Table 4. MPU_RASR Register`.
+pub fn extract_peripheral_and_register_from_heading(
+    text: &str,
+) -> Option<(Option<String>, String)> {
     static RE_REG_TITLE: OnceLock<Regex> = OnceLock::new();
     let re = RE_REG_TITLE.get_or_init(|| {
         Regex::new(
-            r"^(?:Table\s+\d+(?:[-\.]\d+)*\s*[:\.]?\s*)?([A-Z][A-Z0-9_x]{1,31}(?:\[[A-Za-z0-9_]+\])?)\s+Register$",
+            r"^(?:Table\s+\d+(?:[-\.]\d+)*\s*[:\.]?\s*)?(?:([A-Z][A-Z0-9_]{1,20})\s*:\s*)?([A-Z][A-Z0-9_x]{1,31}(?:\[[A-Za-z0-9_]+\])?)(?:\s*,\s*[A-Z][A-Z0-9_x]{1,31}(?:\[[A-Za-z0-9_]+\])?)*\s+Registers?$",
         )
         .expect("valid regex")
     });
     let caps = re.captures(text.trim())?;
-    let cand = caps.get(1)?.as_str();
+    let periph = caps.get(1).map(|m| m.as_str().to_string());
+    let cand = caps.get(2)?.as_str();
     const REJECT: &[&str] = &[
         "LIST",
         "SUMMARY",
@@ -758,7 +828,13 @@ pub fn extract_register_name_from_heading_or_caption(text: &str) -> Option<Strin
     if REJECT.iter().any(|w| cand.eq_ignore_ascii_case(w)) {
         return None;
     }
-    Some(cand.to_string())
+    Some((periph, cand.to_string()))
+}
+
+/// Extracts a standalone register name from a heading or table caption of the form
+/// `<REG_NAME> Register`, `<PERIPH>: <REG_NAME> Register`, or `Table N. <REG_NAME> Register`.
+pub fn extract_register_name_from_heading_or_caption(text: &str) -> Option<String> {
+    extract_peripheral_and_register_from_heading(text).map(|(_, reg)| reg)
 }
 
 /// Entry extracted from a section's Register Summary / List of Registers table.
@@ -848,6 +924,140 @@ pub fn build_bitmap_summary_from_table(table: &ExtractedTable) -> Option<String>
     build_bitmap_summary_from_table_with_profile(table, &RegisterProfile::default())
 }
 
+fn split_inline_field_and_description(cell_text: &str, register_name: &str) -> (String, String) {
+    static RE_INLINE_FIELD: OnceLock<Regex> = OnceLock::new();
+    let re = RE_INLINE_FIELD.get_or_init(|| {
+        Regex::new(r"^([A-Z][A-Z0-9_\[\]:\-]{0,31})\s*:\s*(.*)$").expect("valid regex")
+    });
+    let t = cell_text.trim();
+    if t.is_empty() || t == "-" {
+        return ("RESERVED".to_string(), "-".to_string());
+    }
+    let low = t.to_ascii_lowercase();
+    if low == "reserved" || low.starts_with("reserved.") || low.starts_with("reserved ") {
+        return ("RESERVED".to_string(), t.to_string());
+    }
+    if let Some(caps) = re.captures(t) {
+        let cand = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let rest = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+        if !matches!(cand, "NOTE" | "WARNING" | "CAUTION" | "EXAMPLE") {
+            let desc = if rest.is_empty() {
+                cand.to_string()
+            } else {
+                rest.to_string()
+            };
+            return (cand.to_string(), desc);
+        }
+    }
+    let fallback = if !register_name.is_empty() && register_name != "REG" {
+        register_name.to_string()
+    } else {
+        "VALUE".to_string()
+    };
+    (fallback, t.to_string())
+}
+
+/// Computes a bitfield's reset value from the parent register's reset value (`0x00000500`, `0x000X0000`, `0b...`)
+/// when all bits in `bits_spec` fall on deterministic (non-`X`) nibbles/bits.
+pub fn compute_field_reset_from_register_reset(reg_reset: &str, bits_spec: &str) -> Option<String> {
+    let mut b_trim = bits_spec.trim();
+    if let Some(rest) = b_trim
+        .strip_prefix("Bits ")
+        .or_else(|| b_trim.strip_prefix("Bit "))
+        .or_else(|| b_trim.strip_prefix("bits "))
+        .or_else(|| b_trim.strip_prefix("bit "))
+    {
+        b_trim = rest.trim();
+    }
+    b_trim = b_trim.trim_start_matches('[').trim_end_matches(']').trim();
+    if b_trim.is_empty() || b_trim.contains(',') || b_trim.contains('/') {
+        return None;
+    }
+
+    let (msb, lsb): (usize, usize) = if let Some((a, b)) = b_trim
+        .split_once(':')
+        .or_else(|| b_trim.split_once('-'))
+        .or_else(|| b_trim.split_once('–'))
+        .or_else(|| b_trim.split_once(".."))
+    {
+        let n1: usize = a.trim().parse().ok()?;
+        let n2: usize = b.trim().parse().ok()?;
+        (n1.max(n2), n1.min(n2))
+    } else {
+        let n: usize = b_trim.parse().ok()?;
+        (n, n)
+    };
+    let width = msb - lsb + 1;
+    if msb >= 64 || width > 64 {
+        return None;
+    }
+
+    let r_clean: String = reg_reset.chars().filter(|c| !c.is_whitespace()).collect();
+    if r_clean.is_empty() || r_clean.eq_ignore_ascii_case("N/A") || r_clean == "-" {
+        return None;
+    }
+
+    let mut field_val = 0u64;
+    if let Some(bin_str) = r_clean
+        .strip_prefix("0b")
+        .or_else(|| r_clean.strip_prefix("0B"))
+    {
+        if bin_str.is_empty() || bin_str.len() > 64 {
+            return None;
+        }
+        for bit in lsb..=msb {
+            if bit < bin_str.len() {
+                let ch = bin_str.as_bytes()[bin_str.len() - 1 - bit] as char;
+                let b_val = match ch {
+                    '0' => 0u64,
+                    '1' => 1u64,
+                    _ => return None,
+                };
+                field_val |= b_val << (bit - lsb);
+            }
+        }
+    } else {
+        let hex_str = r_clean
+            .strip_prefix("0x")
+            .or_else(|| r_clean.strip_prefix("0X"))
+            .or_else(|| {
+                r_clean
+                    .strip_suffix('h')
+                    .or_else(|| r_clean.strip_suffix('H'))
+            })?;
+        if hex_str.is_empty()
+            || hex_str.len() > 16
+            || !hex_str
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X')
+        {
+            return None;
+        }
+        for bit in lsb..=msb {
+            let nib_idx = bit / 4;
+            let bit_in_nib = bit % 4;
+            if nib_idx < hex_str.len() {
+                let ch = hex_str.as_bytes()[hex_str.len() - 1 - nib_idx] as char;
+                if ch == 'x' || ch == 'X' {
+                    return None;
+                }
+                let nib = ch.to_digit(16)? as u64;
+                field_val |= ((nib >> bit_in_nib) & 1) << (bit - lsb);
+            }
+        }
+    }
+
+    if width == 1 {
+        Some(if field_val == 1 {
+            "1".to_string()
+        } else {
+            "0".to_string()
+        })
+    } else {
+        Some(format!("0x{field_val:X}"))
+    }
+}
+
 /// Profile-aware builder for a compact 1-line bit-map summary from a `Field Descriptions` table.
 pub fn build_bitmap_summary_from_table_with_profile(
     table: &ExtractedTable,
@@ -857,11 +1067,21 @@ pub fn build_bitmap_summary_from_table_with_profile(
     if table.rows.is_empty() {
         return None;
     }
+    let reg_hint = table
+        .caption
+        .as_deref()
+        .and_then(extract_register_name_from_heading_or_caption)
+        .unwrap_or_default();
     let mut parts = Vec::new();
     for row in &table.rows {
         if row.len() >= map.min_cols {
             let bits = row.get(map.bits_col).map(|s| s.trim()).unwrap_or("");
-            let field = row.get(map.field_col).map(|s| s.trim()).unwrap_or("");
+            let raw_field = row.get(map.field_col).map(|s| s.trim()).unwrap_or("");
+            let field = if map.field_col == map.desc_col {
+                split_inline_field_and_description(raw_field, &reg_hint).0
+            } else {
+                raw_field.to_string()
+            };
             let access = map
                 .access_col
                 .and_then(|c| row.get(c))
@@ -932,10 +1152,24 @@ pub fn extract_bitfields_from_table_with_profile(
             .get(map.bits_col)
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        let field_name = row
-            .get(map.field_col)
-            .map(|s| s.trim().to_string())
+        let raw_desc = row
+            .get(map.desc_col)
+            .map(|d| {
+                d.replace("<br>", "; ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
             .unwrap_or_default();
+        let (field_name, description) = if map.field_col == map.desc_col {
+            split_inline_field_and_description(&raw_desc, register_name)
+        } else {
+            let f = row
+                .get(map.field_col)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            (f, raw_desc)
+        };
         let access = map
             .access_col
             .and_then(|c| row.get(c))
@@ -950,15 +1184,6 @@ pub fn extract_bitfields_from_table_with_profile(
             .filter(|s| !s.is_empty())
             .unwrap_or("-")
             .to_string();
-        let description = row
-            .get(map.desc_col)
-            .map(|d| {
-                d.replace("<br>", "; ")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_default();
 
         if !is_valid_bit_spec(&bits)
             || field_name.is_empty()
@@ -988,9 +1213,88 @@ pub fn extract_bitfields_from_table_with_profile(
     out
 }
 
+fn infer_prose_bitfield_access(description: &str) -> &'static str {
+    let low: String = description
+        .chars()
+        .filter(|&c| !matches!(c, '\'' | '`' | '‘' | '’' | '"'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    let clears_via_other_reg = (low.contains("cleared by writing 1 to ")
+        && !low.contains("cleared by writing 1 to this bit")
+        && !low.contains("cleared by writing 1 to it"))
+        || low.contains("writing 1 to clr_");
+
+    if !clears_via_other_reg
+        && (low.contains("cleared by writing 1")
+            || low.contains("clear by writing 1")
+            || low.contains("cleared by software writing 1")
+            || low.contains("cleared by software by writing 1"))
+    {
+        return "RW1C";
+    }
+    if low.contains("cleared by writing 0")
+        || low.contains("clear by writing 0")
+        || low.contains("cleared by software writing 0")
+        || low.contains("cleared by software by writing 0")
+    {
+        return "RW0C";
+    }
+    if low.contains("write-only")
+        || low.contains("write only")
+        || low.contains("set by software to clear")
+        || low.contains("written by software to clear")
+        || low.contains("setting this bit to 1 clears")
+        || low.contains("setting this bit to 1 resets")
+        || ((low.contains("writing 0 has no effect") || low.contains("0: no effect"))
+            && (low.contains("set by software") || low.contains("written by software"))
+            && !low.contains("cleared by software"))
+    {
+        return "WO";
+    }
+
+    let is_software_writable = low.contains("set and cleared by software")
+        || low.contains("set and reset by software")
+        || low.contains("written by software")
+        || low.contains("modified by software")
+        || low.contains("set by software")
+        || low.contains("set only by software")
+        || low.contains("configured as output");
+
+    let cleared_directly_by_sw = low.contains("cleared by software")
+        && !low.contains("cannot be cleared by software")
+        && !low.contains("cleared by software setting")
+        && !low.contains("cleared by software by setting")
+        && !low.contains("cleared by software writing 1 to the");
+
+    let is_explicit_ro = (low.contains("read-only") || low.contains("read only"))
+        && !low.contains("not read-only")
+        && !low.contains("not read only")
+        && !low.contains("read-only when")
+        && !low.contains("read only when")
+        && !is_software_writable;
+
+    let is_hw_status_flag = (low.contains("set by hardware")
+        || low.contains("set and cleared by hardware")
+        || low.contains("set and reset by hardware")
+        || low.contains("updated by hardware")
+        || low.contains("this flag indicates")
+        || low.contains("this flag is raised")
+        || low.contains("this flag is set")
+        || low.contains("this bit indicates"))
+        && !is_software_writable
+        && !cleared_directly_by_sw;
+
+    if is_explicit_ro || is_hw_status_flag || clears_via_other_reg {
+        "RO"
+    } else {
+        "R/W"
+    }
+}
+
 /// Extracts a `RegisterBitfield` from a prose bitfield definition paragraph such as:
-/// `Bits 31:0 MODE[15:0][1:0]: Port x configuration I/O pin y ...` or
-/// `Bit 16 LCKK: Lock key ...`
+/// `Bits 31:0 MODE[15:0][1:0]: Port x configuration I/O pin y ...`,
+/// `Bit 16 LCKK: Lock key ...`, or `- Bit 7 – I: Global Interrupt Enable ...`.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_bitfield_from_paragraph(
     text: &str,
@@ -1008,7 +1312,7 @@ pub fn extract_bitfield_from_paragraph(
     static RE_PROSE_BITFIELD: OnceLock<Regex> = OnceLock::new();
     let re = RE_PROSE_BITFIELD.get_or_init(|| {
         Regex::new(
-            r"^Bits?\s+(\d+(?:\s*[:\-]\s*\d+)?(?:\s*,\s*\d+(?:\s*[:\-]\s*\d+)?)*)\s+([A-Za-z0-9_+]+(?:\[[A-Za-z0-9_:\-.\s,+*]+\]|\{[A-Za-z0-9_:\-.\s,+*]+\})*)(?:\s*:\s*|\s+)(.+)$",
+            r"^(?:[-•*]\s*)?Bits?\s+(\d+(?:\s*[:\-–]\s*\d+)?(?:\s*,\s*\d+(?:\s*[:\-–]\s*\d+)?)*)\s*(?:[\-\u{2013}\u{2014}]\s*|\s+)([A-Za-z0-9_+]+(?:\[[A-Za-z0-9_:\-.\s,+*]+\]|\{[A-Za-z0-9_:\-.\s,+*]+\})*)(?:\s*:\s*|\s+)(.+)$",
         )
         .expect("valid regex")
     });
@@ -1023,7 +1327,7 @@ pub fn extract_bitfield_from_paragraph(
     let bits = caps
         .get(1)?
         .as_str()
-        .replace(':', "-")
+        .replace([':', '–'], "-")
         .split_whitespace()
         .collect::<String>();
     let field_name = m_field.as_str().trim().to_string();
@@ -1033,26 +1337,9 @@ pub fn extract_bitfield_from_paragraph(
 
     let desc_raw = m_desc.as_str().trim();
     let description = desc_raw.split_whitespace().collect::<Vec<_>>().join(" ");
-
-    let low = description.to_ascii_lowercase();
-    let is_software_writable = low.contains("set and cleared by software")
-        || low.contains("written by software")
-        || low.contains("configured as output");
-    let is_unconditional_ro = (low.contains("read-only") || low.contains("read only"))
-        && !low.contains("not read-only")
-        && !low.contains("not read only")
-        && !low.contains("read-only when")
-        && !low.contains("read only when")
-        && !is_software_writable;
-    let access = if is_unconditional_ro {
-        "RO"
-    } else if low.contains("write-only") || low.contains("write only") {
-        "WO"
-    } else if low.contains("cleared by writing 1") || low.contains("clear by writing 1") {
-        "RW1C"
-    } else {
-        "R/W"
-    };
+    let access = infer_prose_bitfield_access(&description);
+    let field_reset = compute_field_reset_from_register_reset(reg_reset, &bits)
+        .unwrap_or_else(|| "-".to_string());
 
     Some(RegisterBitfield {
         peripheral: peripheral.to_string(),
@@ -1070,7 +1357,7 @@ pub fn extract_bitfield_from_paragraph(
         bits,
         field_name,
         access: access.to_string(),
-        field_reset: "-".to_string(),
+        field_reset,
         description,
         section_file: section_file.to_string(),
         line_number,
@@ -1604,5 +1891,162 @@ mod tests {
         let removed = suppress_visual_register_bitboxes(&mut spans, &lines, &[]);
         assert_eq!(removed, 1);
         assert!(spans.iter().all(|s| s.consumed));
+    }
+
+    #[test]
+    fn test_rp2040_inline_bitfield_schema_and_periph_prefixed_heading() {
+        assert_eq!(
+            extract_peripheral_and_register_from_heading("M0PLUS: MPU_RASR Register"),
+            Some((Some("M0PLUS".to_string()), "MPU_RASR".to_string()))
+        );
+        assert_eq!(
+            extract_peripheral_and_register_from_heading("BUS_PRIORITY Register"),
+            Some((None, "BUS_PRIORITY".to_string()))
+        );
+        let tb = ExtractedTable {
+            id: "p244-table-1".to_string(),
+            caption: Some("BUS_PRIORITY Register".to_string()),
+            page_start: 244,
+            page_end: 244,
+            bbox: BBox::new(0.0, 0.0, 400.0, 100.0),
+            headers: vec![
+                "Bits".to_string(),
+                "Description".to_string(),
+                "Type".to_string(),
+                "Reset".to_string(),
+            ],
+            rows: vec![
+                vec![
+                    "31:13".to_string(),
+                    "Reserved.".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                ],
+                vec![
+                    "12".to_string(),
+                    "DMA_W: 0 - low priority, 1 - high priority".to_string(),
+                    "RW".to_string(),
+                    "0x0".to_string(),
+                ],
+            ],
+            section_file: "sections/02-bus.md".to_string(),
+            line_number: 10,
+        };
+        assert!(is_field_description_table(&tb));
+        let bfs = extract_bitfields_from_table(
+            &tb,
+            "BUSCTRL",
+            "BUS_PRIORITY",
+            "0x000",
+            "0x0",
+            "sections/02-bus.md",
+            10,
+        );
+        assert_eq!(bfs.len(), 2);
+        assert_eq!(bfs[0].field_name, "RESERVED");
+        assert_eq!(bfs[1].field_name, "DMA_W");
+        assert_eq!(bfs[1].access, "RW");
+        assert_eq!(bfs[1].field_reset, "0x0");
+    }
+
+    #[test]
+    fn test_stm32_prose_bitfield_reset_and_access_inference() {
+        assert_eq!(
+            compute_field_reset_from_register_reset("0xC0000000", "31").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            compute_field_reset_from_register_reset("0xC0000000", "27").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            compute_field_reset_from_register_reset("0x000X0000", "18").as_deref(),
+            None
+        );
+        assert_eq!(
+            compute_field_reset_from_register_reset("0x000X0000", "15").as_deref(),
+            Some("0")
+        );
+        let bf_ro = extract_bitfield_from_paragraph(
+            "Bit 16 BSY1: Busy This flag indicates that a Flash memory operation is in progress.",
+            "FLASH",
+            "FLASH_SR",
+            "0x010",
+            "0x000X0000",
+            "sections/03-flash.md",
+            10,
+            76,
+        )
+        .expect("BSY1");
+        assert_eq!(bf_ro.access, "RO");
+        assert_eq!(bf_ro.field_reset, "-");
+
+        let bf_rw1c = extract_bitfield_from_paragraph(
+            "Bit 1 OPERR: Operation error Set by hardware when an operation fails. Cleared by writing ‘1’.",
+            "FLASH",
+            "FLASH_SR",
+            "0x010",
+            "0x000X0000",
+            "sections/03-flash.md",
+            20,
+            77,
+        )
+        .expect("OPERR");
+        assert_eq!(bf_rw1c.access, "RW1C");
+        assert_eq!(bf_rw1c.field_reset, "0");
+    }
+
+    #[test]
+    fn test_avr_register_heading_and_bullet_prose_bitfields() {
+        let lines = vec![
+            TextLine {
+                text: "10.4.1 SREG – AVR Status Register".to_string(),
+                bbox: BBox::new(50.0, 100.0, 300.0, 112.0),
+                font_size: 12.0,
+                is_bold: true,
+                spans: Vec::new(),
+            },
+            TextLine {
+                text: "Bit 7 6 5 4 3 2 1 0".to_string(),
+                bbox: BBox::new(50.0, 120.0, 400.0, 130.0),
+                font_size: 9.0,
+                is_bold: false,
+                spans: Vec::new(),
+            },
+            TextLine {
+                text: "0x3F (0x5F) I T H S V N Z C SREG".to_string(),
+                bbox: BBox::new(50.0, 132.0, 420.0, 142.0),
+                font_size: 9.0,
+                is_bold: false,
+                spans: Vec::new(),
+            },
+            TextLine {
+                text: "Initial Value 0 0 0 0 0 0 0 0".to_string(),
+                bbox: BBox::new(50.0, 144.0, 400.0, 154.0),
+                font_size: 9.0,
+                is_bold: false,
+                spans: Vec::new(),
+            },
+        ];
+        let parsed = parse_register_heading_with_profile(&lines, 0, &RegisterProfile::default())
+            .expect("AVR SREG heading");
+        assert_eq!(parsed.register_name, "SREG");
+        assert_eq!(parsed.offset, "0x3F");
+        assert_eq!(parsed.reset, "0x00");
+
+        let bf = extract_bitfield_from_paragraph(
+            "- Bit 7 – I: Global Interrupt Enable The Global Interrupt Enable bit must be set.",
+            "CPU",
+            "SREG",
+            "0x3F",
+            "0x00",
+            "sections/01-cpu.md",
+            30,
+            10,
+        )
+        .expect("AVR bulleted bitfield");
+        assert_eq!(bf.bits, "7");
+        assert_eq!(bf.field_name, "I");
+        assert_eq!(bf.field_reset, "0");
     }
 }

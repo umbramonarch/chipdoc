@@ -347,6 +347,7 @@ fn classify_chipdoc_error(err: &ChipdocError) -> &'static str {
         ChipdocError::PdfiumBind(_) => "PdfiumBindError",
         ChipdocError::Pdfium { .. } => "PdfiumExtractionError",
         ChipdocError::InvalidPageRange(_) => "InvalidPageRangeError",
+        ChipdocError::InvalidRegex { .. } => "InvalidRegexError",
         ChipdocError::Io { .. } => "IoError",
         ChipdocError::Json(_) => "JsonSerializationError",
         ChipdocError::Image { .. } => "ImageEncodingError",

@@ -196,9 +196,10 @@ pub fn detect_page_figures_with_options(
             }
         }
 
-        // Fallback: if no art region exists above the caption, search BELOW the caption
-        // (handles manuals where `Figure X.` captions are placed at the top of the diagram).
+        // Fallback: if no art region exists above the caption, search BELOW or ALONGSIDE the caption
+        // (handles manuals where `Figure X.` captions are placed at the top or left-margin sidebar of the diagram).
         if art_region.is_none() {
+            let is_left_sidebar_caption = line.bbox.x1 <= page.width * 0.32;
             let mut y_limit_bottom = page.height * 0.895;
             for next in lines.iter().skip(line_idx + 1) {
                 if (next.bbox.y0 - line.bbox.y0).abs() <= 15.0
@@ -208,10 +209,15 @@ pub fn detect_page_figures_with_options(
                     continue;
                 }
                 let next_t = next.text.trim();
-                if parse_valid_figure_caption(next).is_some()
-                    || next_t.starts_with("Table ")
-                    || is_prose_or_heading(next, page.width)
+                let is_next_fig_or_tbl =
+                    parse_valid_figure_caption(next).is_some() || next_t.starts_with("Table ");
+                if is_left_sidebar_caption
+                    && !is_next_fig_or_tbl
+                    && next.bbox.x1 <= page.width * 0.32
                 {
+                    continue;
+                }
+                if is_next_fig_or_tbl || is_prose_or_heading(next, page.width) {
                     y_limit_bottom = y_limit_bottom.min(next.bbox.y0 - 2.0);
                     break;
                 }
@@ -228,14 +234,23 @@ pub fn detect_page_figures_with_options(
                 }
             }
 
+            let min_art_y0 = if is_left_sidebar_caption {
+                line.bbox.y0 - 45.0
+            } else {
+                line.bbox.y0 - 12.0
+            };
             let mut below_boxes: Vec<BBox> = candidate_art_boxes
                 .iter()
                 .copied()
                 .filter(|b| {
                     let cx = b.center_x();
+                    let alongside_sidebar = is_left_sidebar_caption
+                        && b.x0 >= line.bbox.x1 - 12.0
+                        && b.y0 <= line.bbox.y1 + 30.0
+                        && b.y1 >= line.bbox.y0 - 30.0;
                     cx >= col_x0
                         && cx <= col_x1
-                        && b.y0 >= line.bbox.y0 - 6.0
+                        && (b.y0 >= min_art_y0 || alongside_sidebar)
                         && b.y1 <= y_limit_bottom + 6.0
                         && !claimed_regions.iter().any(|cr| cr.overlaps(b, 1.0))
                 })
@@ -372,10 +387,11 @@ fn find_caption_column_bounds(lines: &[TextLine], line_idx: usize, page_w: f32) 
             && (other.bbox.center_x() - line.bbox.center_x()).abs() >= 40.0
             && parse_valid_figure_caption(other).is_some()
         {
+            let mid_x = (line.bbox.x1.min(other.bbox.x1) + line.bbox.x0.max(other.bbox.x0)) * 0.5;
             if line.bbox.center_x() < other.bbox.center_x() {
-                return (0.0, other.bbox.x0 - 4.0);
+                return (0.0, mid_x.max(line.bbox.x1));
             } else {
-                return (line.bbox.x0 - 15.0, page_w);
+                return (mid_x.min(line.bbox.x0), page_w);
             }
         }
     }
@@ -723,5 +739,42 @@ mod tests {
         assert!(figures[0].bbox.y1 < 240.0);
         assert!(!page.spans[2].consumed);
         assert!(!page.spans[3].consumed);
+    }
+
+    #[test]
+    fn test_side_by_side_and_left_sidebar_figure_captions() {
+        let mut page = RawPageData {
+            page_number: 6,
+            width: 595.0,
+            height: 842.0,
+            spans: vec![
+                TextSpan {
+                    text: "Figure 3. Sequence for".to_string(),
+                    bbox: BBox::new(56.0, 405.0, 141.0, 415.0),
+                    font_size: 9.0,
+                    is_bold: true,
+                    is_mono: false,
+                    is_vertical: false,
+                    consumed: false,
+                },
+                TextSpan {
+                    text: "VBUS power sense.".to_string(),
+                    bbox: BBox::new(56.0, 417.0, 135.0, 427.0),
+                    font_size: 9.0,
+                    is_bold: false,
+                    is_mono: false,
+                    is_vertical: false,
+                    consumed: false,
+                },
+            ],
+            grid_segments: Vec::new(),
+            graphic_bboxes: Vec::new(),
+            image_bboxes: vec![BBox::new(169.0, 402.0, 538.0, 623.0)],
+            links: Vec::new(),
+        };
+        let (figures, _) = detect_page_figures(&mut page, &[]);
+        assert_eq!(figures.len(), 1);
+        assert_eq!(figures[0].id, "fig-3");
+        assert!(figures[0].bbox.x1 > 500.0);
     }
 }

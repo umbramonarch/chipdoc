@@ -232,7 +232,11 @@ pub fn contains_hw_token_bounded(haystack: &str, needle: &str) -> bool {
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_ascii_alphanumeric());
-        let next_ch = h[start + n.len()..].chars().next();
+        let tail = &h[start + n.len()..];
+        if tail.starts_with("...") {
+            continue;
+        }
+        let next_ch = tail.chars().next();
         let next_ok = if n.ends_with(|c: char| c.is_ascii_digit()) || n.len() <= 4 {
             next_ch.is_none_or(|c| !c.is_ascii_alphanumeric())
         } else {
@@ -249,52 +253,38 @@ pub fn contains_hw_token_bounded(haystack: &str, needle: &str) -> bool {
 /// into a canonical `u64` integer for exact numerical address/offset comparison.
 pub fn parse_hw_hex(token: &str) -> Option<u64> {
     let clean = token.trim().replace('_', "");
-    if let Some(hex) = clean
+    let hex = clean
         .strip_prefix("0x")
         .or_else(|| clean.strip_prefix("0X"))
-    {
-        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return u64::from_str_radix(hex, 16).ok();
-        }
-    }
-    if let Some(hex) = clean.strip_suffix('h').or_else(|| clean.strip_suffix('H')) {
-        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return u64::from_str_radix(hex, 16).ok();
-        }
-    }
-    None
+        .or_else(|| clean.strip_suffix('h'))
+        .or_else(|| clean.strip_suffix('H'))?;
+    (!hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| u64::from_str_radix(hex, 16).ok())?
 }
 
 /// Resolves `target` into one or more converted bundle directories.
 /// If `target` is itself a bundle (contains `meta.json`), returns `[target]`.
 /// Otherwise searches `target` (and `target/output` if `target` is `.`) for subdirectories with `meta.json`.
 pub fn resolve_bundles(target: &Path) -> Result<Vec<PathBuf>> {
-    if target.join("meta.json").exists() && target.join("INDEX.md").exists() {
+    let is_bundle = |p: &Path| p.join("meta.json").exists() && p.join("INDEX.md").exists();
+    if is_bundle(target) {
         return Ok(vec![target.to_path_buf()]);
     }
     let output_candidate = Path::new("output").join(target);
-    if output_candidate.join("meta.json").exists() && output_candidate.join("INDEX.md").exists() {
+    if is_bundle(&output_candidate) {
         return Ok(vec![output_candidate]);
     }
 
     let mut bundles = Vec::new();
-    let search_roots = if target.join("output").is_dir() {
-        vec![target.to_path_buf(), target.join("output")]
-    } else {
-        vec![target.to_path_buf()]
-    };
-
+    let mut search_roots = vec![target.to_path_buf()];
+    if target.join("output").is_dir() {
+        search_roots.push(target.join("output"));
+    }
     for root in search_roots {
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir()
-                    && p.join("meta.json").exists()
-                    && p.join("INDEX.md").exists()
-                    && !bundles.contains(&p)
-                {
-                    bundles.push(p);
-                }
+        for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_dir() && is_bundle(&p) && !bundles.contains(&p) {
+                bundles.push(p);
             }
         }
     }
@@ -313,8 +303,7 @@ pub fn load_bundle_status(bundle_dir: &Path) -> Option<BundleStatus> {
         metadata: DocMetadata,
         sanity: SanityReport,
     }
-    let meta_path = bundle_dir.join("meta.json");
-    let content = fs::read_to_string(meta_path).ok()?;
+    let content = fs::read_to_string(bundle_dir.join("meta.json")).ok()?;
     let parsed: MetaFile = serde_json::from_str(&content).ok()?;
     Some(BundleStatus {
         bundle_dir: bundle_dir.to_path_buf(),
@@ -328,27 +317,22 @@ pub fn scan_workspace_status(workspace_root: &Path) -> WorkspaceStatus {
     let mut bundles = Vec::new();
     let mut converted_stems = std::collections::HashSet::new();
 
-    if let Ok(dirs) = resolve_bundles(workspace_root) {
-        for d in dirs {
-            if let Some(st) = load_bundle_status(&d) {
-                converted_stems.insert(st.metadata.doc_stem.clone());
-                bundles.push(st);
-            }
+    for d in resolve_bundles(workspace_root).into_iter().flatten() {
+        if let Some(st) = load_bundle_status(&d) {
+            converted_stems.insert(st.metadata.doc_stem.clone());
+            bundles.push(st);
         }
     }
 
     let mut pdfs = Vec::new();
     collect_pdfs_bounded(workspace_root, 0, 3, &mut pdfs);
     pdfs.sort();
-
     let unconverted_pdfs = pdfs
         .into_iter()
         .filter(|p| {
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            !converted_stems.contains(stem)
+            !converted_stems.contains(p.file_stem().and_then(|s| s.to_str()).unwrap_or_default())
         })
         .collect();
-
     WorkspaceStatus {
         bundles,
         unconverted_pdfs,
@@ -359,23 +343,19 @@ fn collect_pdfs_bounded(dir: &Path, depth: usize, max_depth: usize, out: &mut Ve
     if depth > max_depth {
         return;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if p.is_dir() {
-            if name_str.starts_with('.')
-                || name_str == "target"
-                || name_str == "node_modules"
-                || name_str == "output"
-                || name_str == "bin"
+            if !name_str.starts_with('.')
+                && !matches!(
+                    name_str.as_ref(),
+                    "target" | "node_modules" | "output" | "bin"
+                )
             {
-                continue;
+                collect_pdfs_bounded(&p, depth + 1, max_depth, out);
             }
-            collect_pdfs_bounded(&p, depth + 1, max_depth, out);
         } else if p
             .extension()
             .and_then(|e| e.to_str())
@@ -499,25 +479,21 @@ fn query_single_register_formatted(
                 let (loc, page_str) = (cols[9], cols[10]);
                 let page_num = page_str.parse::<usize>().unwrap_or(0);
                 let field_tuple = (
-                    bits.to_string(),
-                    field.to_string(),
-                    access.to_string(),
-                    f_reset.to_string(),
-                    desc.to_string(),
+                    bits.into(),
+                    field.into(),
+                    access.into(),
+                    f_reset.into(),
+                    desc.into(),
                 );
-
                 if let Some(card) = cards.last_mut().filter(|last| {
                     last.peripheral == periph
                         && last.register == reg
                         && last.offset == offset
-                        && page_num >= last.start_page
-                        && page_num <= last.end_page + 1
+                        && (last.start_page..=last.end_page + 1).contains(&page_num)
                 }) {
                     if page_num > card.end_page {
                         card.end_page = page_num;
-                        if card.start_page != card.end_page {
-                            card.page = format!("{}-{}", card.start_page, card.end_page);
-                        }
+                        card.page = format!("{}-{}", card.start_page, card.end_page);
                     }
                     if !card
                         .fields
@@ -529,14 +505,14 @@ fn query_single_register_formatted(
                 } else {
                     cards.push(RegCard {
                         bundle_name: bundle_name.clone(),
-                        peripheral: periph.to_string(),
-                        register: reg.to_string(),
-                        offset: offset.to_string(),
-                        reset: reset.to_string(),
-                        location: loc.to_string(),
+                        peripheral: periph.into(),
+                        register: reg.into(),
+                        offset: offset.into(),
+                        reset: reset.into(),
+                        location: loc.into(),
                         start_page: page_num,
                         end_page: page_num,
-                        page: page_str.to_string(),
+                        page: page_str.into(),
                         fields: vec![field_tuple],
                         match_score: 0,
                     });
@@ -544,25 +520,25 @@ fn query_single_register_formatted(
             }
 
             for card in &mut cards {
-                let periph_u = card.peripheral.to_ascii_uppercase();
-                let reg_u = card.register.to_ascii_uppercase();
-                let short_reg = card
+                let (periph_u, reg_u) = (
+                    card.peripheral.to_ascii_uppercase(),
+                    card.register.to_ascii_uppercase(),
+                );
+                let (reg_prefix, short_reg) = card
                     .register
                     .split_once('_')
-                    .map(|(_, r)| r)
-                    .unwrap_or(&card.register);
+                    .unwrap_or(("", &card.register));
                 let short_reg_u = short_reg.to_ascii_uppercase();
-                let reg_prefix = card.register.split_once('_').map(|(p, _)| p).unwrap_or("");
-
-                let combined_dot = format!("{periph_u}.{reg_u}");
-                let combined_under = format!("{periph_u}_{reg_u}");
-                let combined_short_dot = format!("{periph_u}.{short_reg_u}");
-                let combined_short_under = format!("{periph_u}_{short_reg_u}");
-
-                let hex_match = match (q.hex_value, parse_hw_hex(&card.offset)) {
-                    (Some(qv), Some(ov)) => qv == ov,
-                    _ => false,
-                };
+                let (combined_dot, combined_under) =
+                    (format!("{periph_u}.{reg_u}"), format!("{periph_u}_{reg_u}"));
+                let (combined_short_dot, combined_short_under) = (
+                    format!("{periph_u}.{short_reg_u}"),
+                    format!("{periph_u}_{short_reg_u}"),
+                );
+                let hex_match = q
+                    .hex_value
+                    .zip(parse_hw_hex(&card.offset))
+                    .is_some_and(|(a, b)| a == b);
 
                 let periph_filter_ok = q.peripheral_hint.as_ref().is_none_or(|ph| {
                     periph_u.contains(ph)
@@ -778,6 +754,15 @@ pub fn query_tables_formatted_with_filter(
     limit: usize,
     row_filter: Option<&str>,
 ) -> Result<String> {
+    if let Some(pat) = row_filter {
+        RegexBuilder::new(pat)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| ChipdocError::InvalidRegex {
+                pattern: pat.to_string(),
+                message: e.to_string(),
+            })?;
+    }
     let q_lower = query.trim().to_ascii_lowercase();
     let expanded_queries: Vec<String> = crate::profile::expand_query_with_aliases(bundles, query)
         .into_iter()
@@ -1056,20 +1041,35 @@ pub fn query_sections_formatted(
                         continue;
                     };
                     let all_lines: Vec<&str> = md.lines().collect();
-                    let found_idx = all_lines.iter().position(|l| {
-                        let trimmed = l.trim_start();
-                        trimmed.starts_with("##")
-                            && trimmed
-                                .trim_start_matches('#')
-                                .trim_start()
-                                .to_ascii_lowercase()
-                                .strip_prefix(dotted_num)
-                                .is_some_and(|rest| {
-                                    rest.chars()
-                                        .next()
-                                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '.')
-                                })
-                    });
+                    let matches_dotted_heading = |l: &str| {
+                        l.trim_start()
+                            .strip_prefix("##")
+                            .and_then(|s| {
+                                s.trim_start_matches('#')
+                                    .trim_start()
+                                    .to_ascii_lowercase()
+                                    .strip_prefix(dotted_num)
+                                    .and_then(|r| {
+                                        r.chars()
+                                            .next()
+                                            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '.')
+                                            .then_some(())
+                                    })
+                            })
+                            .is_some()
+                    };
+                    let has_mini_toc_page_suffix = |l: &str| {
+                        let head = l.rsplit_once(" (p. ").map_or(l, |(h, _)| h).trim();
+                        let words: Vec<&str> = head.split_whitespace().collect();
+                        words.len() >= 3
+                            && words.last().is_some_and(|w| {
+                                (2..=4).contains(&w.len()) && w.chars().all(|c| c.is_ascii_digit())
+                            })
+                    };
+                    let found_idx = all_lines
+                        .iter()
+                        .position(|l| matches_dotted_heading(l) && !has_mini_toc_page_suffix(l))
+                        .or_else(|| all_lines.iter().position(|l| matches_dotted_heading(l)));
 
                     if let Some(start_idx) = found_idx {
                         out.push_str(&format!(
@@ -1268,20 +1268,18 @@ pub fn query_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) -> 
 
 fn query_single_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) -> Result<String> {
     type XrefRow = (String, String, String, String, String, String);
-    let to_xref_row = |cols: &[&str]| -> XrefRow {
+    let to_xref_row = |c: &[&str]| -> XrefRow {
         (
-            cols[0].to_string(),
-            cols[1].to_string(),
-            cols[2].to_string(),
-            cols[3].to_string(),
-            cols[4].to_string(),
-            cols[5].to_string(),
+            c[0].into(),
+            c[1].into(),
+            c[2].into(),
+            c[3].into(),
+            c[4].into(),
+            c[5].into(),
         )
     };
-
     let q = NormalizedHwQuery::parse(symbol);
-    let sym_upper = q.symbol.to_ascii_uppercase();
-    let raw_upper = q.raw.to_ascii_uppercase();
+    let (sym_upper, raw_upper) = (q.symbol.to_ascii_uppercase(), q.raw.to_ascii_uppercase());
     let alias_targets: Vec<String> = crate::profile::expand_query_with_aliases(bundles, symbol)
         .into_iter()
         .skip(1)
@@ -1296,9 +1294,7 @@ fn query_single_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) 
             let mut scored_hits: Vec<(u8, XrefRow)> = Vec::new();
 
             if let Ok(content) = fs::read_to_string(&xref_tsv) {
-                let mut seen_loc: std::collections::HashSet<(String, String)> =
-                    std::collections::HashSet::new();
-                // Pass 1: exact, template, or bounded token match on `symbol` or `peripheral`
+                let mut seen_loc = std::collections::HashSet::new();
                 for line in content.lines().skip(1) {
                     let cols: Vec<&str> = line.split('\t').collect();
                     if cols.len() < 6 {
@@ -1307,12 +1303,10 @@ fn query_single_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) 
                     let (xsym, xperiph) = (cols[0], cols[2]);
                     let (xsym_u, xperiph_u) =
                         (xsym.to_ascii_uppercase(), xperiph.to_ascii_uppercase());
-
                     let periph_hint_ok = q.peripheral_hint.as_ref().is_none_or(|ph| {
                         hw_tokens_compatible(xperiph, ph).is_some()
                             || contains_hw_token_bounded(&xsym_u, ph)
                     });
-
                     let score: u8 = if xsym_u == raw_upper
                         || (!q.explicit_sep && xsym_u == sym_upper)
                     {
@@ -1338,10 +1332,7 @@ fn query_single_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) 
                     } else {
                         0
                     };
-                    if score == 0 {
-                        continue;
-                    }
-                    if seen_loc.insert((cols[1].to_string(), cols[4].to_string())) {
+                    if score > 0 && seen_loc.insert((cols[1].to_string(), cols[4].to_string())) {
                         scored_hits.push((score, to_xref_row(&cols)));
                     }
                 }
@@ -1352,21 +1343,31 @@ fn query_single_xref_formatted(bundles: &[PathBuf], symbol: &str, limit: usize) 
                     ("table", "tables.tsv"),
                     ("figure", "figures.tsv"),
                 ] {
-                    if let Ok(c) = fs::read_to_string(bundle_dir.join("index").join(file)) {
-                        for line in c.lines().skip(1) {
-                            if contains_hw_token_bounded(&line.to_ascii_uppercase(), &sym_upper) {
-                                let summary = line.replace('\t', " | ");
-                                let row = [q.symbol.as_str(), kind, "-", &summary, "-", "-"];
-                                scored_hits.push((1, to_xref_row(&row)));
-                            }
-                        }
+                    let Ok(c) = fs::read_to_string(bundle_dir.join("index").join(file)) else {
+                        continue;
+                    };
+                    for line in c
+                        .lines()
+                        .skip(1)
+                        .filter(|l| contains_hw_token_bounded(&l.to_ascii_uppercase(), &sym_upper))
+                    {
+                        let summary = line.replace('\t', " | ");
+                        scored_hits.push((
+                            1,
+                            to_xref_row(&[q.symbol.as_str(), kind, "-", &summary, "-", "-"]),
+                        ));
                     }
                 }
             }
 
             scored_hits.sort_by_key(|a| std::cmp::Reverse(a.0));
-            let hits: Vec<XrefRow> = scored_hits.into_iter().map(|(_, row)| row).collect();
-            (bundle_name, hits)
+            if scored_hits.iter().any(|(s, _)| *s >= 2) {
+                scored_hits.retain(|(s, _)| *s >= 2);
+            }
+            (
+                bundle_name,
+                scored_hits.into_iter().map(|(_, row)| row).collect(),
+            )
         })
         .collect();
 
@@ -1540,7 +1541,10 @@ pub fn parallel_bundle_search(
     let re = RegexBuilder::new(pattern)
         .case_insensitive(ignore_case)
         .build()
-        .map_err(|e| ChipdocError::InvalidPageRange(format!("Invalid regex '{pattern}': {e}")))?;
+        .map_err(|e| ChipdocError::InvalidRegex {
+            pattern: pattern.to_string(),
+            message: e.to_string(),
+        })?;
 
     let is_literal = !ignore_case
         && !pattern.chars().any(|c| {
@@ -1563,30 +1567,13 @@ pub fn parallel_bundle_search(
         let bundle_name = bundle_display_name(bundle_dir);
 
         // 1. TSV index searches
-        let index_specs = [
-            (
-                k == "all" || k.starts_with("reg"),
-                "Registers (`index/registers.tsv`)",
-                "registers.tsv",
-            ),
-            (
-                k == "all" || k.starts_with("tab"),
-                "Tables (`index/tables.tsv`)",
-                "tables.tsv",
-            ),
-            (
-                k == "all" || k.starts_with("fig"),
-                "Figures (`index/figures.tsv`)",
-                "figures.tsv",
-            ),
-            (
-                k == "all" || k.starts_with("xref"),
-                "Cross-Refs (`index/xref.tsv`)",
-                "xref.tsv",
-            ),
-        ];
-        for (enabled, label, filename) in index_specs {
-            if !enabled {
+        for (prefix, label, filename) in [
+            ("reg", "Registers (`index/registers.tsv`)", "registers.tsv"),
+            ("tab", "Tables (`index/tables.tsv`)", "tables.tsv"),
+            ("fig", "Figures (`index/figures.tsv`)", "figures.tsv"),
+            ("xref", "Cross-Refs (`index/xref.tsv`)", "xref.tsv"),
+        ] {
+            if k != "all" && !k.starts_with(prefix) {
                 continue;
             }
             let Ok(content) = fs::read_to_string(bundle_dir.join("index").join(filename)) else {
@@ -1597,26 +1584,28 @@ pub fn parallel_bundle_search(
                 .skip(1)
                 .filter(|line| matches_line(line))
                 .collect();
-            if !all_matches.is_empty() {
-                out.push_str(&format!(
-                    "=== [{bundle_name}] {label} ({} hits) ===\n",
-                    all_matches.len()
-                ));
-                for m in all_matches.iter().take(limit) {
-                    if compact && m.len() > 180 {
-                        out.push_str(&format!("  {}...\n", &m[..177]));
-                    } else {
-                        out.push_str(&format!("  {m}\n"));
-                    }
-                }
-                if all_matches.len() > limit {
-                    out.push_str(&format!(
-                        "  ... +{} more matches in `{filename}` (pass `--limit` to expand)\n",
-                        all_matches.len() - limit
-                    ));
-                }
-                out.push('\n');
+            if all_matches.is_empty() {
+                continue;
             }
+            out.push_str(&format!(
+                "=== [{bundle_name}] {label} ({} hits) ===\n",
+                all_matches.len()
+            ));
+            for m in all_matches.iter().take(limit) {
+                let row = if compact && m.len() > 180 {
+                    format!("{}...", &m[..177])
+                } else {
+                    (*m).to_string()
+                };
+                out.push_str(&format!("  {row}\n"));
+            }
+            if all_matches.len() > limit {
+                out.push_str(&format!(
+                    "  ... +{} more matches in `{filename}` (pass `--limit` to expand)\n",
+                    all_matches.len() - limit
+                ));
+            }
+            out.push('\n');
         }
 
         // 2. Parallel scan of `sections/*.md` using Rayon

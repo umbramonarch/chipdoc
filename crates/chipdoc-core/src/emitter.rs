@@ -6,7 +6,7 @@ use crate::model::{
 use crate::profile::{merged_aliases, DocProfile};
 use crate::registers::{
     extract_bitfield_from_paragraph, extract_bitfields_from_table_with_profile,
-    extract_offset_and_reset_from_text, extract_register_name_from_heading_or_caption,
+    extract_offset_and_reset_from_text, extract_peripheral_and_register_from_heading,
     extract_register_summary_entries, infer_peripheral_from_register_name,
     infer_peripheral_from_registers_heading, infer_peripheral_name,
 };
@@ -177,11 +177,13 @@ pub fn build_section_files_with_profile(
                 PageBlock::Heading {
                     level, text, page, ..
                 } => {
-                    if let Some(reg_cand) = extract_register_name_from_heading_or_caption(text) {
+                    if let Some((explicit_periph, reg_cand)) =
+                        extract_peripheral_and_register_from_heading(text)
+                    {
                         let periph = resolve_register_peripheral(
                             &shard_peripheral,
                             &active_peripheral,
-                            "",
+                            explicit_periph.as_deref().unwrap_or(""),
                             &reg_cand,
                         );
                         let off = summary_offsets
@@ -205,6 +207,12 @@ pub fn build_section_files_with_profile(
                         md_lines.push(format!(
                             "### [{periph}.{eff_reg}] Offset: {off} | Reset: N/A (p. {page})"
                         ));
+                        md_lines.push(String::new());
+                        continue;
+                    }
+
+                    if looks_like_mini_toc_heading(text, *page) {
+                        md_lines.push(text.clone());
                         md_lines.push(String::new());
                         continue;
                     }
@@ -278,7 +286,14 @@ pub fn build_section_files_with_profile(
                 PageBlock::Paragraph { text, page, .. } => {
                     let (para_off, para_rst) = extract_offset_and_reset_from_text(text);
                     if let Some(off) = para_off {
-                        if !active_offset.is_empty() && off != active_offset {
+                        if !active_register.is_empty()
+                            && (active_offset.is_empty() || active_offset == "N/A")
+                        {
+                            active_offset = off;
+                        } else if !active_offset.is_empty()
+                            && active_offset != "N/A"
+                            && off != active_offset
+                        {
                             // A new Address offset appeared without a RegisterHeading; clear stale active_register
                             active_register.clear();
                             active_offset.clear();
@@ -314,10 +329,10 @@ pub fn build_section_files_with_profile(
                         indexed_table.caption =
                             Some(format!("{} ({})", active_section_heading, indexed_table.id));
                     }
-                    if let Some(cap_reg) = indexed_table
+                    if let Some((explicit_periph, cap_reg)) = indexed_table
                         .caption
                         .as_deref()
-                        .and_then(extract_register_name_from_heading_or_caption)
+                        .and_then(extract_peripheral_and_register_from_heading)
                     {
                         if active_register.is_empty()
                             || !active_register.eq_ignore_ascii_case(&cap_reg)
@@ -325,7 +340,7 @@ pub fn build_section_files_with_profile(
                             let periph = resolve_register_peripheral(
                                 &shard_peripheral,
                                 &active_peripheral,
-                                "",
+                                explicit_periph.as_deref().unwrap_or(""),
                                 &cap_reg,
                             );
                             let off = summary_offsets
@@ -497,6 +512,43 @@ fn update_peripheral_from_heading(
             }
         }
     }
+}
+
+fn looks_like_mini_toc_heading(text: &str, current_page: usize) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 3 || !words[0].contains('.') {
+        return false;
+    }
+    let Some(last) = words.last() else {
+        return false;
+    };
+    let Ok(target_page) = last.parse::<usize>() else {
+        return false;
+    };
+    if target_page == current_page || target_page == 0 {
+        return false;
+    }
+    let prev_low = words[words.len() - 2].to_ascii_lowercase();
+    if matches!(
+        prev_low.as_str(),
+        "register" | "channel" | "timer" | "mode" | "port" | "bank" | "group" | "level" | "part"
+    ) && last.len() == 1
+    {
+        return false;
+    }
+    last.len() >= 2
+        || matches!(
+            prev_low.as_str(),
+            "overview"
+                | "registers"
+                | "operation"
+                | "introduction"
+                | "summary"
+                | "architecture"
+                | "description"
+                | "features"
+                | "configuration"
+        )
 }
 
 fn resolve_register_peripheral(

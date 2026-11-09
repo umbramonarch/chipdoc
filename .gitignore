@@ -23,6 +23,7 @@ perf.data*
 # Generated Agent Documentation Bundles & local telemetry sinks
 /output/
 /out/
+/.chipdoc/
 
 # Python cache
 __pycache__/

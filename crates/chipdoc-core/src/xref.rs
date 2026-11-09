@@ -462,7 +462,29 @@ fn truncate_summary(s: &str, max_chars: usize) -> String {
     if clean.chars().count() <= max_chars {
         clean
     } else {
-        let mut out: String = clean.chars().take(max_chars.saturating_sub(3)).collect();
+        let budget = max_chars.saturating_sub(3);
+        let raw_prefix: String = clean.chars().take(budget).collect();
+        let next_ch = clean.chars().nth(budget);
+        let mut out = if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if let Some(idx) =
+                raw_prefix.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            {
+                if idx >= budget / 2 {
+                    raw_prefix[..idx].to_string()
+                } else {
+                    raw_prefix
+                }
+            } else {
+                raw_prefix
+            }
+        } else {
+            raw_prefix
+        };
+        out = out
+            .trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '(' | '[' | ',' | ':' | ';')
+            })
+            .to_string();
         out.push_str("...");
         out
     }
@@ -590,5 +612,13 @@ mod tests {
         assert!(!xrefs.iter().any(|x| x.symbol == "A1"));
         assert!(!xrefs.iter().any(|x| x.symbol == "DD"));
         assert!(!xrefs.iter().any(|x| x.symbol == "KB"));
+    }
+
+    #[test]
+    fn test_truncate_summary_preserves_word_boundaries() {
+        let s = "[Table 12] PA0 | I/O | FT | TIM2_CH1, USART2_CTS, ADC_IN0, COMP1_OUT, PA11, PA12, PA15";
+        let truncated = truncate_summary(s, 81);
+        assert!(truncated.ends_with("..."));
+        assert!(!truncated.contains("PA1..."));
     }
 }

@@ -42,6 +42,12 @@ All notable changes to this project are listed here. Versions follow
 - **Calibration, CLI Flags, Logging & Cache Completeness (`profile.rs`, `sanity.rs`, `logging.rs`, `lib.rs`, `main.rs`)**:
   - Retained `raw_ir.json` across calibration runs for repeatable `<150ms` re-calibration (with automatic source PDF fallback when `raw_ir.json` is absent) and eliminated false-positive `needs_calibration` triggers on pure datasheets.
   - Enabled `allow_hyphen_values = true` on `--features` (`--features "-visual_bitbox_dedup"`), wired `StrictTableGrid` and `StructuredTelemetry` flags and `--log-format` into the pipeline and `calibrate` subcommand, made `.claudeignore` header insertion idempotent, and checked `pages.tsv` and `aliases.tsv` in `try_load_cached_bundle`.
+  - Added unboxed header band capture above table top borders, 4-column inline `FIELD: description` bitfield schema support (`Bits | Description | Type | Reset`), and `<PERIPH>: <REG> Register` heading extraction for RP2040-style datasheets (`BUG-01`).
+  - Computed prose bitfield reset values from parent register reset values (`0x...`, `...h`, `0b...` with `X` mask awareness) and inferred `RO`, `RW1C`, `RW0C`, and `WO` access modes from prose descriptions (`BUG-02`).
+  - Added AVR/Microchip `<sec> <REG> – <Title> Register` heading recognition, inline `0x3F (0x5F)` bit-box offset & `Initial Value` bit-row parsing, and bulleted/en-dash prose bitfield extraction (`BUG-03`).
+  - Supported left-sidebarfigure captions (`Figure 3` / `Figure 4` beside right-column artwork) and rejected uncaptioned sliced-prose link-box tables (`BUG-04`).
+  - Fixed Y-band collinear horizontal segment merging and `colspan` cell rebalancing in electrical tables (`BUG-05`), suppressed chapter mini-TOC lines with trailing page numbers from heading promotion (`BUG-06`), enforced word-boundary summary truncation and tiered score cutoffs in `xref` (`BUG-07`), and normalized `V DD/DDA` -> `VDD/VDDA`, soft-hyphens, split uppercase identifiers, and landscape `N/M` page footers (`BUG-08`).
+  - Formatted `CalibrationProbe` banner status tags dynamically (`[AUTO-VERIFIED]`, `[CALIBRATED]`, `[CALIBRATION NEEDED]`), added `ChipdocError::InvalidRegex`, gitignored `/.chipdoc/` with workspace-root profile discovery, and wired `CHIPDOC_METRICS_PATH` and `CHIPDOC_ERROR_REPORT_PATH` into `calibrate_bundle` and `inspect_pdf` (`BUG-09`..`BUG-12`).
 
 ## [1.1.0] - 2026-10-27
 

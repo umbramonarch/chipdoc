@@ -145,6 +145,8 @@ pub fn normalize_technical_text(input: &str) -> String {
     static RE_SPLIT_SEC_MULTIDOT: OnceLock<Regex> = OnceLock::new();
     static RE_SPLIT_SEC_TWODOT: OnceLock<Regex> = OnceLock::new();
     static RE_SPLIT_SUPPLY_SUB: OnceLock<Regex> = OnceLock::new();
+    static RE_SLASH_SUPPLY_SUB: OnceLock<Regex> = OnceLock::new();
+    static RE_STRAY_ENUM_E: OnceLock<Regex> = OnceLock::new();
     static RE_MULTI_SPACE: OnceLock<Regex> = OnceLock::new();
 
     let re_markup = RE_INLINE_MARKUP.get_or_init(|| {
@@ -178,11 +180,19 @@ pub fn normalize_technical_text(input: &str) -> String {
         Regex::new(r"\b([VI])\s+(DDA|DDIO\d*|DD|SSA|SS|BAT|REF(?:INT|[+-])?)\b")
             .expect("valid regex")
     });
+    let re_slash_supply = RE_SLASH_SUPPLY_SUB.get_or_init(|| {
+        Regex::new(r"\b(V(?:DD|DDA|DDIO\d*|SS|SSA))\s*/\s*(DDA|DDIO\d*|DD|SSA|SS)\b")
+            .expect("valid regex")
+    });
+    let re_stray_enum_e = RE_STRAY_ENUM_E.get_or_init(|| {
+        Regex::new(r"\b([01]:)\s+e\s+([A-Z]{3,}[A-Z0-9_]*)\b").expect("valid regex")
+    });
     let re_space = RE_MULTI_SPACE.get_or_init(|| Regex::new(r"[ \t]{2,}").expect("valid regex"));
 
     // Fast character-level replacements first
+    let chars: Vec<char> = input.chars().collect();
     let mut s = String::with_capacity(input.len() + 8);
-    for ch in input.chars() {
+    for (idx, &ch) in chars.iter().enumerate() {
         if let Some(mapped) = map_symbol_pua_char(ch) {
             s.push(mapped);
             continue;
@@ -193,7 +203,14 @@ pub fn normalize_technical_text(input: &str) -> String {
             '\u{2126}' => s.push('Ω'),
             '\u{00A0}' | '\u{2007}' | '\u{202F}' | '\u{2009}' => s.push(' '),
             '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' => {} // zero-width / soft hyphen
-            '\u{0002}' | '\u{2212}' => s.push('-'), // PDFium soft-hyphen (0x02) and mathematical minus -> ASCII '-'
+            '\u{0002}' => {
+                let prev_lower = idx > 0 && chars[idx - 1].is_ascii_lowercase();
+                let next_lower = idx + 1 < chars.len() && chars[idx + 1].is_ascii_lowercase();
+                if !prev_lower || !next_lower {
+                    s.push('-');
+                }
+            }
+            '\u{2212}' => s.push('-'), // mathematical minus -> ASCII '-'
             c if c.is_control() && c != '\n' && c != '\t' => {}
             _ => s.push(ch),
         }
@@ -247,8 +264,10 @@ pub fn normalize_technical_text(input: &str) -> String {
     let s = re_sec_multidot.replace_all(&s, "$1.$2.$3").into_owned();
     let s = re_sec_twodot.replace_all(&s, "$1.$2 $3").into_owned();
 
-    // Rejoin split supply/reference subscript symbols (e.g. "V DDA" -> "VDDA", "V DDIO1" -> "VDDIO1")
+    // Rejoin split supply/reference subscript symbols (e.g. "V DDA" -> "VDDA", "V DDIO1" -> "VDDIO1", "VDD/DDA" -> "VDD/VDDA")
     let s = re_supply_sub.replace_all(&s, "$1$2").into_owned();
+    let s = re_slash_supply.replace_all(&s, "$1/V$2").into_owned();
+    let s = re_stray_enum_e.replace_all(&s, "$1 $2").into_owned();
 
     re_space.replace_all(s.trim(), " ").into_owned()
 }
@@ -510,7 +529,12 @@ pub fn clean_pages_with_profile(
                 let in_h_margin = span.bbox.y1 <= top_limit || span.bbox.y0 >= bottom_limit;
                 let in_v_margin =
                     span.is_vertical && (span.bbox.x1 <= left_limit || span.bbox.x0 >= right_limit);
-                if in_h_margin || in_v_margin || is_stat_repeated {
+                let is_exact_page_fraction = span.bbox.y0 >= page.height * 0.82 && {
+                    let st = span.text.trim();
+                    let exact = format!("{}/{num_pages}", page.page_number);
+                    st == exact || st.eq_ignore_ascii_case(&format!("page {exact}"))
+                };
+                if in_h_margin || in_v_margin || is_stat_repeated || is_exact_page_fraction {
                     let key = normalize_header_footer_key(&span.text);
                     let is_repeated = num_pages >= 3
                         && !key.is_empty()
@@ -520,7 +544,7 @@ pub fn clean_pages_with_profile(
                             .text
                             .split(|c: char| !c.is_ascii_alphanumeric())
                             .any(|tok| doc_anchors.contains(tok));
-                    let is_page_num = is_margin_page_number(&span.text);
+                    let is_page_num = is_margin_page_number(&span.text) || is_exact_page_fraction;
                     let is_boiler = is_boilerplate_span(&span.text) || matches_custom_boiler;
 
                     if is_repeated || is_stat_repeated || has_doc_anchor || is_page_num || is_boiler
@@ -801,11 +825,62 @@ pub fn assemble_text_lines(spans: &[TextSpan], y_tolerance: f32) -> Vec<TextLine
                 let min_font = sp.font_size.min(prev.font_size);
                 let style_changed =
                     prev.is_bold != sp.is_bold || (prev.font_size - sp.font_size).abs() >= 0.8;
-                let intra_word_continuation = !style_changed
+                let sp_trim = sp.text.trim();
+                let prev_trim = prev.text.trim();
+                let prev_last = prev_trim
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or("")
+                    .trim_start_matches(['(', '[']);
+                let sp_first = sp_trim
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches([')', ']', '.', ',', ':', ';']);
+                let is_hw_ident_frag = |t: &str| {
+                    !t.is_empty()
+                        && !matches!(
+                            t,
+                            "A" | "I"
+                                | "OR"
+                                | "IN"
+                                | "TO"
+                                | "ON"
+                                | "AT"
+                                | "BY"
+                                | "IF"
+                                | "IS"
+                                | "NO"
+                                | "SO"
+                                | "UP"
+                                | "OF"
+                                | "AS"
+                                | "AN"
+                                | "BE"
+                                | "DO"
+                                | "GO"
+                        )
+                        && t.chars().all(|c| {
+                            c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == 'x'
+                        })
+                };
+                let ident_continuation = !style_changed
+                    && !prev.text.ends_with(char::is_whitespace)
+                    && !sp.text.starts_with(char::is_whitespace)
+                    && ((prev_last.ends_with('_') && is_hw_ident_frag(sp_first))
+                        || (sp_first.starts_with('_') && is_hw_ident_frag(prev_last))
+                        || (is_hw_ident_frag(prev_last)
+                            && is_hw_ident_frag(sp_first)
+                            && (prev_last.contains('_')
+                                || sp_first.contains('_')
+                                || prev_last.len() <= 2
+                                || sp_first.len() == 1)));
+                let intra_word_continuation = (!style_changed
                     && prev.text.ends_with(|c: char| c.is_ascii_alphabetic())
-                    && sp.text.starts_with(|c: char| c.is_ascii_lowercase());
+                    && sp.text.starts_with(|c: char| c.is_ascii_lowercase()))
+                    || ident_continuation;
                 let space_thresh = if intra_word_continuation {
-                    (min_font * 0.145).max(1.15)
+                    (min_font * 0.175).max(1.55)
                 } else {
                     (min_font * 0.06).max(0.45)
                 };
@@ -821,9 +896,6 @@ pub fn assemble_text_lines(spans: &[TextSpan], y_tolerance: f32) -> Vec<TextLine
                         .chars()
                         .next()
                         .is_some_and(|c| c.is_alphanumeric() || c == '(' || c == '[');
-
-                let sp_trim = sp.text.trim();
-                let prev_trim = prev.text.trim();
 
                 let sp_is_script =
                     sp.font_size < max_font * 0.85 && sp_trim.len() <= 3 && gap <= 2.5;
@@ -1111,5 +1183,27 @@ mod tests {
             slugify("10.3 General-Purpose Input/Output (GPIO)"),
             "10-3-general-purpose-input-output-gpio"
         );
+    }
+
+    #[test]
+    fn test_vdd_slash_subscripts_and_split_hw_identifier_join() {
+        assert_eq!(normalize_technical_text("V DD/DDA"), "VDD/VDDA");
+        assert_eq!(normalize_technical_text("0: e GPIOD"), "0: GPIOD");
+        assert_eq!(normalize_technical_text("ti\u{0002}mer"), "timer");
+
+        let spans = vec![
+            make_span(
+                "eneration upon setting the OPER",
+                282.87,
+                100.0,
+                414.35,
+                110.0,
+                9.0,
+            ),
+            make_span("R flag in the FLASH_SR", 415.19, 100.0, 509.37, 110.0, 9.0),
+        ];
+        let lines = assemble_text_lines(&spans, 2.2);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.contains("OPERR flag"));
     }
 }

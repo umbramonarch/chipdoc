@@ -147,7 +147,7 @@ pub(crate) fn is_bit_number_header_line(text: &str) -> bool {
     static RE_BIT_HDR: OnceLock<Regex> = OnceLock::new();
     let re = RE_BIT_HDR.get_or_init(|| {
         Regex::new(
-            r"^(?:63\s+62\s+61\s+60|47\s+46\s+45\s+44|31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4(?:\s+3\s+2\s+1\s+0)?|0\s+1\s+2\s+3(?:\s+4\s+5\s+6\s+7)?|8\s+9\s+10\s+11|16\s+17\s+18\s+19)\b",
+            r"^(?:(?i:bits?)\s+)?(?:63\s+62\s+61\s+60|47\s+46\s+45\s+44|31\s+30\s+29\s+28|23\s+22\s+21\s+20|15\s+14\s+13\s+12|7\s+6\s+5\s+4(?:\s+3\s+2\s+1\s+0)?|0\s+1\s+2\s+3(?:\s+4\s+5\s+6\s+7)?|8\s+9\s+10\s+11|16\s+17\s+18\s+19)\b",
         )
         .expect("valid regex")
     });
@@ -186,23 +186,32 @@ fn detect_grid_table_regions_with_profile(
         return Vec::new();
     }
 
-    // Merge collinear horizontal cell-border segments on the same Y coordinate BEFORE filtering by min_h_len.
-    // This handles XSL-FO / FrameMaker tables where a 15-column table's horizontal rule is drawn as 15 adjacent cell segments.
-    raw_h.sort_by(|a, b| {
-        a.y0.partial_cmp(&b.y0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    let mut merged_h: Vec<GridSegment> = Vec::new();
+    // Merge collinear horizontal cell-border segments on the same Y band BEFORE filtering by min_h_len.
+    // Group into 1.8pt Y bands first and sort each band left-to-right by x0 so sub-pixel y0 jitter never drops rules.
+    raw_h.sort_by(|a, b| a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut y_bands: Vec<Vec<GridSegment>> = Vec::new();
     for seg in raw_h {
-        if let Some(last) = merged_h.last_mut() {
-            if (seg.y0 - last.y0).abs() <= 1.8 && seg.x0 <= last.x1 + 6.0 {
-                last.x1 = last.x1.max(seg.x1);
+        if let Some(band) = y_bands.last_mut() {
+            if (seg.y0 - band[0].y0).abs() <= 1.8 {
+                band.push(seg);
                 continue;
             }
         }
-        merged_h.push(seg);
+        y_bands.push(vec![seg]);
+    }
+    let mut merged_h: Vec<GridSegment> = Vec::new();
+    for mut band in y_bands {
+        band.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
+        for seg in band {
+            if let Some(last) = merged_h.last_mut() {
+                if (seg.y0 - last.y0).abs() <= 1.8 && seg.x0 <= last.x1 + 6.0 {
+                    last.x0 = last.x0.min(seg.x0);
+                    last.x1 = last.x1.max(seg.x1);
+                    continue;
+                }
+            }
+            merged_h.push(seg);
+        }
     }
 
     let mut h_segs: Vec<GridSegment> = merged_h
@@ -463,8 +472,9 @@ fn is_major_heading_line(line: &TextLine) -> bool {
 
 fn is_prose_bitfield_line(text: &str) -> bool {
     static RE_PROSE_BF: OnceLock<Regex> = OnceLock::new();
-    let re = RE_PROSE_BF
-        .get_or_init(|| Regex::new(r"^Bits?\s+\d+(?:\s*[:\-]\s*\d+)?\b").expect("valid regex"));
+    let re = RE_PROSE_BF.get_or_init(|| {
+        Regex::new(r"^(?:[-•*]\s*)?Bits?\s+\d+(?:\s*[:\-–]\s*\d+)?\b").expect("valid regex")
+    });
     re.is_match(text.trim())
 }
 
@@ -477,7 +487,7 @@ fn has_bitfield_header_band_below(
     let mut joined = String::new();
     for l in lines {
         let cy = l.bbox.center_y();
-        if cy >= y_top + 1.0
+        if cy >= y_top - 16.0
             && cy <= y_top + 22.0
             && l.bbox.x0 >= cluster_x0 - 8.0
             && l.bbox.x1 <= cluster_x1 + 8.0
@@ -489,9 +499,109 @@ fn has_bitfield_header_band_below(
         }
     }
     let low = joined.to_ascii_lowercase();
-    (low.starts_with("bits ") || low.starts_with("bit "))
-        && (low.contains("name") || low.contains("field"))
+    (low.starts_with("bits ") || low.starts_with("bit ") || low.contains(" bits "))
+        && (low.contains("name")
+            || low.contains("field")
+            || (low.contains("description") && (low.contains("type") || low.contains("reset"))))
         && (low.contains("description") || low.contains("type") || low.contains("reset"))
+}
+
+fn prepend_unboxed_header_band(page: &RawPageData, cand: &mut CandidateTableRegion) {
+    let above_spans: Vec<TextSpan> = page
+        .spans
+        .iter()
+        .filter(|s| {
+            let cx = s.bbox.center_x();
+            let cy = s.bbox.center_y();
+            !s.consumed
+                && cx >= cand.bbox.x0 - 4.0
+                && cx <= cand.bbox.x1 + 4.0
+                && cy >= cand.bbox.y0 - 18.0
+                && cy <= cand.bbox.y0 - 0.5
+                && cand
+                    .caption_bbox
+                    .as_ref()
+                    .is_none_or(|cb| !cb.contains_center_of(&s.bbox, 2.0))
+        })
+        .cloned()
+        .collect();
+    if above_spans.is_empty() {
+        return;
+    }
+    let above_lines = assemble_text_lines(&above_spans, 2.2);
+    let Some(hline) = above_lines.last() else {
+        return;
+    };
+    let lt = hline.text.trim();
+    if is_table_caption(lt)
+        || is_figure_caption_line(lt)
+        || is_major_heading_line(hline)
+        || crate::registers::extract_register_name_from_heading_or_caption(lt).is_some()
+    {
+        return;
+    }
+    const HEADER_KWS: &[&str] = &[
+        "bit",
+        "bits",
+        "name",
+        "field",
+        "description",
+        "type",
+        "access",
+        "reset",
+        "offset",
+        "register",
+        "symbol",
+        "parameter",
+        "min",
+        "typ",
+        "max",
+        "unit",
+        "units",
+        "pin",
+        "function",
+        "value",
+        "default",
+    ];
+    let kw_hits = lt
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .filter(|w| HEADER_KWS.contains(&w.to_ascii_lowercase().as_str()))
+        .count();
+    if kw_hits >= 2 {
+        let new_y0 = (hline.bbox.y0 - 1.5).min(cand.bbox.y0 - 5.5);
+        cand.bbox.y0 = new_y0;
+        cand.h_rules.insert(0, new_y0);
+    }
+}
+
+fn looks_like_sliced_prose_table(
+    internal_lines: &[TextLine],
+    headers: &[String],
+    body_rows: &[Vec<String>],
+) -> bool {
+    if internal_lines.len() > 4 || body_rows.len() > 2 {
+        return false;
+    }
+    if headers.iter().chain(body_rows.iter().flatten()).any(|c| {
+        let t = c.trim();
+        matches!(t, "." | "," | ";" | ":" | "in" | "or" | "and" | "for")
+            || t.starts_with(", ")
+            || t.starts_with(". ")
+    }) {
+        return true;
+    }
+    let joined: String = internal_lines
+        .iter()
+        .map(|l| l.text.trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    joined.contains("is shown in")
+        || joined.contains("please refer to")
+        || joined.contains("for more information")
+        || joined.contains("see figure")
+        || joined.contains("see appendix")
 }
 
 fn looks_like_code_listing(lines: &[TextLine]) -> bool {
@@ -518,10 +628,12 @@ fn looks_like_code_listing(lines: &[TextLine]) -> bool {
 fn build_table_from_region(
     page: &mut RawPageData,
     page_lines: &[TextLine],
-    cand: CandidateTableRegion,
+    mut cand: CandidateTableRegion,
     ordinal: usize,
     profile: &crate::profile::DocProfile,
 ) -> Option<ExtractedTable> {
+    prepend_unboxed_header_band(page, &mut cand);
+
     // Gather all unconsumed spans inside the table bounding box
     let table_spans: Vec<TextSpan> = page
         .spans
@@ -547,8 +659,10 @@ fn build_table_from_region(
         return None;
     }
 
+    let has_explicit_table_caption = cand.caption_bbox.is_some();
+
     // Reject uncaptioned non-table regions (Callout/Note boxes, Mini-TOCs/Printed TOCs, CAD title blocks)
-    if cand.caption.is_none() {
+    if !has_explicit_table_caption {
         // Callout / Note boxes
         if cand.h_rules.len() <= 3
             && cand.v_rules.len() < 3
@@ -599,7 +713,7 @@ fn build_table_from_region(
 
     // Determine row intervals `[y_top, y_bottom]` from horizontal rules
     let row_intervals = build_row_intervals(&cand.h_rules, &internal_lines, strict_grid);
-    if row_intervals.len() < 2 {
+    if row_intervals.is_empty() {
         return None;
     }
 
@@ -622,12 +736,12 @@ fn build_table_from_region(
         &page.grid_segments,
     );
 
-    if raw_rows.len() < 2 {
+    if raw_rows.is_empty() || (raw_rows.len() == 1 && !row_looks_like_bitfield_data(&raw_rows[0])) {
         return None;
     }
 
     // Reject uncaptioned sparse mechanical CAD grids (>= 12 columns and < 22% non-empty cells)
-    if cand.caption.is_none() && col_intervals.len() >= 12 {
+    if !has_explicit_table_caption && col_intervals.len() >= 12 {
         let total_cells = raw_rows.len() * col_intervals.len();
         let non_empty_cells: usize = raw_rows
             .iter()
@@ -642,6 +756,11 @@ fn build_table_from_region(
     // Flatten multi-level headers if the top 2 rows are both header rows (e.g., "-40°C" over "TYP | MAX")
     let (mut headers, mut body_rows) = split_and_flatten_headers(raw_rows);
     if headers.is_empty() || body_rows.is_empty() {
+        return None;
+    }
+    if !has_explicit_table_caption
+        && looks_like_sliced_prose_table(&internal_lines, &headers, &body_rows)
+    {
         return None;
     }
 
@@ -730,35 +849,13 @@ fn looks_like_visual_register_bitbox(
 }
 
 pub(crate) fn is_bitbox_access_or_reserved_token(tok: &str, custom_tokens: &[String]) -> bool {
-    matches!(
-        tok,
-        "rw" | "r"
-            | "w"
-            | "rc_w0"
-            | "rc_w1"
-            | "rs"
-            | "rt_w"
-            | "t"
-            | "Res."
-            | "Res"
-            | "RESERVED"
-            | "Reserved"
-            | "WARL"
-            | "WLRL"
-            | "WPRI"
-            | "W1C"
-            | "W1S"
-            | "RO"
-            | "RW"
-            | "WO"
-            | "R/W"
-            | "HS"
-            | "HC"
-            | "R/W-0h"
-            | "RO-0h"
-            | "WO-0h"
-            | "RW1C-0h"
-    ) || custom_tokens.iter().any(|ct| ct.eq_ignore_ascii_case(tok))
+    const KNOWN_ACCESS_TOKENS: &[&str] = &[
+        "rw", "r", "w", "rc_w0", "rc_w1", "rs", "rt_w", "t", "Res.", "Res", "RESERVED", "Reserved",
+        "WARL", "WLRL", "WPRI", "W1C", "W1S", "RO", "RW", "WO", "R/W", "HS", "HC", "R/W-0h",
+        "RO-0h", "WO-0h", "RW1C-0h",
+    ];
+    KNOWN_ACCESS_TOKENS.contains(&tok)
+        || custom_tokens.iter().any(|ct| ct.eq_ignore_ascii_case(tok))
         || {
             static RE_ACC_TOK: OnceLock<Regex> = OnceLock::new();
             let re = RE_ACC_TOK.get_or_init(|| {
@@ -803,6 +900,12 @@ fn build_rows_with_vertical_merges(
         if let Some((c_idx, _)) = best_col {
             col_spans[c_idx].push(sp.clone());
         }
+    }
+
+    // Reassign horizontally merged (`colspan`) bands where an internal vertical rule exists elsewhere in the table
+    // but is absent across a row band and a span straddles the boundary.
+    if num_cols >= 3 {
+        rebalance_colspan_spans(&mut col_spans, row_intervals, col_intervals, grid_segments);
     }
 
     let mut col_has_div = vec![vec![true; num_cols]; num_rows];
@@ -893,6 +996,128 @@ fn build_rows_with_vertical_merges(
         .into_iter()
         .filter(|row| row.iter().any(|c| !c.trim().is_empty()))
         .collect()
+}
+
+fn rebalance_colspan_spans(
+    col_spans: &mut [Vec<TextSpan>],
+    row_intervals: &[(f32, f32)],
+    col_intervals: &[(f32, f32)],
+    grid_segments: &[GridSegment],
+) {
+    let num_cols = col_intervals.len();
+    let table_y0 = row_intervals.first().map(|r| r.0).unwrap_or(0.0);
+    let table_y1 = row_intervals.last().map(|r| r.1).unwrap_or(0.0);
+
+    // Check which internal column boundaries `c` (between col c and c+1) have a vertical rule anywhere in the table
+    let mut has_table_v_rule = vec![false; num_cols - 1];
+    for (c, flag) in has_table_v_rule.iter_mut().enumerate() {
+        let x_div = col_intervals[c].1;
+        *flag = grid_segments.iter().any(|s| {
+            !s.is_horizontal
+                && (s.x0 - x_div).abs() <= 3.5
+                && s.y1 >= table_y0 + 4.0
+                && s.y0 <= table_y1 - 4.0
+                && (s.y1 - s.y0) >= 10.0
+        });
+    }
+    if !has_table_v_rule.iter().any(|&b| b) {
+        return;
+    }
+
+    for &(ry0, ry1) in row_intervals {
+        let mut merged_b = vec![false; num_cols - 1];
+        for c in 0..(num_cols - 1) {
+            if !has_table_v_rule[c] {
+                continue;
+            }
+            let x_div = col_intervals[c].1;
+            let min_v = ((ry1 - ry0).max(1.0) * 0.35).min(8.0);
+            let has_v_in_row = grid_segments.iter().any(|s| {
+                !s.is_horizontal
+                    && (s.x0 - x_div).abs() <= 3.5
+                    && (s.y1.min(ry1) - s.y0.max(ry0)) >= min_v
+            });
+            if !has_v_in_row {
+                let straddles = col_spans[c]
+                    .iter()
+                    .chain(col_spans[c + 1].iter())
+                    .any(|sp| {
+                        let cy = sp.bbox.center_y();
+                        cy >= ry0 - 1.5
+                            && cy <= ry1 + 1.5
+                            && sp.bbox.x0 < x_div - 3.5
+                            && sp.bbox.x1 > x_div + 3.5
+                    });
+                if straddles {
+                    merged_b[c] = true;
+                }
+            }
+        }
+        // Propagate adjacent unruled boundaries within the same row band if any boundary in an unruled run straddles
+        for c in 0..(num_cols - 1) {
+            if merged_b[c] {
+                let mut left = c;
+                while left > 0 && has_table_v_rule[left - 1] {
+                    let x_div = col_intervals[left - 1].1;
+                    let min_v = ((ry1 - ry0).max(1.0) * 0.35).min(8.0);
+                    let has_v = grid_segments.iter().any(|s| {
+                        !s.is_horizontal
+                            && (s.x0 - x_div).abs() <= 3.5
+                            && (s.y1.min(ry1) - s.y0.max(ry0)) >= min_v
+                    });
+                    if !has_v {
+                        merged_b[left - 1] = true;
+                        left -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut right = c + 1;
+                while right < num_cols - 1 && has_table_v_rule[right] {
+                    let x_div = col_intervals[right].1;
+                    let min_v = ((ry1 - ry0).max(1.0) * 0.35).min(8.0);
+                    let has_v = grid_segments.iter().any(|s| {
+                        !s.is_horizontal
+                            && (s.x0 - x_div).abs() <= 3.5
+                            && (s.y1.min(ry1) - s.y0.max(ry0)) >= min_v
+                    });
+                    if !has_v {
+                        merged_b[right] = true;
+                        right += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut c_start = 0usize;
+        while c_start < num_cols - 1 {
+            if !merged_b[c_start] {
+                c_start += 1;
+                continue;
+            }
+            let mut c_end = c_start + 1;
+            while c_end < num_cols - 1 && merged_b[c_end] {
+                c_end += 1;
+            }
+            for src_col in (c_start + 1)..=c_end {
+                let mut kept = Vec::new();
+                let mut moved = Vec::new();
+                for sp in col_spans[src_col].drain(..) {
+                    let cy = sp.bbox.center_y();
+                    if cy >= ry0 - 1.5 && cy <= ry1 + 1.5 {
+                        moved.push(sp);
+                    } else {
+                        kept.push(sp);
+                    }
+                }
+                col_spans[src_col] = kept;
+                col_spans[c_start].extend(moved);
+            }
+            c_start = c_end + 1;
+        }
+    }
 }
 
 fn build_row_intervals(h_rules: &[f32], lines: &[TextLine], strict_grid: bool) -> Vec<(f32, f32)> {
@@ -1261,11 +1486,45 @@ fn sanitize_markdown_cell(s: &str) -> String {
         .to_string()
 }
 
+fn row_looks_like_bitfield_data(row: &[String]) -> bool {
+    if row.len() < 4 || !crate::registers::is_valid_bit_spec(row[0].trim()) {
+        return false;
+    }
+    row[1..].iter().any(|c| {
+        let u = c.trim().to_ascii_uppercase();
+        matches!(
+            u.as_str(),
+            "RW" | "RO" | "WO" | "R/W" | "R" | "W" | "WC" | "SC" | "W1C" | "RW1C" | "-"
+        ) || u.starts_with("0X")
+    })
+}
+
+fn synthesize_bitfield_headers(row: &[String]) -> Vec<String> {
+    let is_acc = |s: &str| {
+        matches!(
+            s.trim().to_ascii_uppercase().as_str(),
+            "RW" | "RO" | "WO" | "R/W" | "R" | "W" | "WC" | "SC" | "W1C" | "RW1C" | "-"
+        )
+    };
+    let names: &[&str] = match row.len() {
+        4 if is_acc(&row[2]) => &["Bits", "Description", "Type", "Reset"],
+        4 => &["Bits", "Field", "Type", "Description"],
+        5 if is_acc(&row[3]) => &["Bits", "Name", "Description", "Type", "Reset"],
+        5 => &["Bits", "Field", "Type", "Reset", "Description"],
+        n => return (1..=n).map(|i| format!("Col {i}")).collect(),
+    };
+    names.iter().map(|s| (*s).to_string()).collect()
+}
+
 /// Detects whether row 0 and row 1 form a 2-level header (e.g. `-40°C | 25°C` above `TYP | MAX`)
 /// and flattens them into a single unambiguous header row.
 fn split_and_flatten_headers(mut rows: Vec<Vec<String>>) -> (Vec<String>, Vec<Vec<String>>) {
     if rows.is_empty() {
         return (Vec::new(), Vec::new());
+    }
+    if row_looks_like_bitfield_data(&rows[0]) {
+        let synth = synthesize_bitfield_headers(&rows[0]);
+        return (synth, rows);
     }
     if rows.len() == 1 {
         return (rows.remove(0), Vec::new());
@@ -1881,5 +2140,43 @@ mod tests {
             "Table 56: ADC characteristics: major update."
         ));
         assert!(!is_table_caption("Table 1-1. Pin Attributes ... 14"));
+    }
+
+    #[test]
+    fn test_bitfield_header_synthesis_and_sliced_prose_rejection() {
+        let rows = vec![vec![
+            "31:0".to_string(),
+            "Full-width counter value".to_string(),
+            "RW".to_string(),
+            "0x00000000".to_string(),
+        ]];
+        let (headers, body) = split_and_flatten_headers(rows);
+        assert_eq!(headers, vec!["Bits", "Description", "Type", "Reset"]);
+        assert_eq!(body.len(), 1);
+
+        let prose_lines = vec![TextLine {
+            text: "The RPi Pico pinout is shown in Figure 2, or see Appendix B.".to_string(),
+            bbox: BBox::new(50.0, 100.0, 450.0, 112.0),
+            font_size: 10.0,
+            is_bold: false,
+            spans: Vec::new(),
+        }];
+        let fake_headers = vec![
+            "Col 1".to_string(),
+            "Figure 2".to_string(),
+            ", or".to_string(),
+            "Appendix B".to_string(),
+        ];
+        let fake_rows = vec![vec![
+            "is shown in".to_string(),
+            "".to_string(),
+            "for the".to_string(),
+            ".".to_string(),
+        ]];
+        assert!(looks_like_sliced_prose_table(
+            &prose_lines,
+            &fake_headers,
+            &fake_rows
+        ));
     }
 }
