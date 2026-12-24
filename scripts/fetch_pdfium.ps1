@@ -3,8 +3,9 @@
 .SYNOPSIS
     Stages the PDFium shared library into ./bin/ for chipdoc.
 .DESCRIPTION
-    Checks ./bin/pdfium.dll first, then checks local Python pypdfium2 caches if present,
-    and otherwise downloads the latest bblanchon/pdfium-binaries release for the current OS/arch.
+    Checks ./bin/pdfium.dll first, then checks PDFIUM_DYNAMIC_LIB_PATH / PDFIUM_LIB_PATH
+    if set, and otherwise downloads the latest bblanchon/pdfium-binaries release for the
+    current OS/arch.
 #>
 
 $ErrorActionPreference = "Stop"
@@ -19,15 +20,15 @@ if ($IsWindows -or $env:OS -eq "Windows_NT") {
         exit 0
     }
 
-    # Check common local pypdfium2 cache paths first for instant offline staging
-    $LocalCandidates = @(
-        "D:\projects\docling\venv\Lib\site-packages\pypdfium2_raw\pdfium.dll"
-    )
-    foreach ($Candidate in $LocalCandidates) {
-        if (Test-Path $Candidate) {
-            Copy-Item -Path $Candidate -Destination $TargetLib -Force
-            Write-Host "[ok] Copied local pdfium.dll from $Candidate -> $TargetLib"
-            exit 0
+    # Check configured PDFium environment variables first for offline staging
+    foreach ($EnvDir in @($env:PDFIUM_DYNAMIC_LIB_PATH, $env:PDFIUM_LIB_PATH)) {
+        if (-not [string]::IsNullOrWhiteSpace($EnvDir)) {
+            $Candidate = Join-Path $EnvDir "pdfium.dll"
+            if (Test-Path $Candidate) {
+                Copy-Item -Path $Candidate -Destination $TargetLib -Force
+                Write-Host "[ok] Copied pdfium.dll from $Candidate -> $TargetLib"
+                exit 0
+            }
         }
     }
 
