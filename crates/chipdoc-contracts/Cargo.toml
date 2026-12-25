@@ -1,0 +1,18 @@
+[package]
+name = "chipdoc-contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ring-0 SystemRDL/CMSIS-SVD compatible register, pin-mux, electrical, errata, and calibration contracts"
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

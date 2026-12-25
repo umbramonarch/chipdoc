@@ -1,0 +1,26 @@
+schema_version = 1
+
+[[terms]]
+term = "raw_ir.json"
+replacement = "out-of-tree atomic store"
+reason = "v2 forbids persisted raw_ir.json intermediate leaks"
+
+[[terms]]
+term = "SENTRY_DSN"
+replacement = "typed domain errors"
+reason = "v2 forbids Sentry telemetry bloat"
+
+[[terms]]
+term = "CHIPDOC_ANALYTICS_ENABLED"
+replacement = "offline deterministic CLI"
+reason = "v2 forbids analytics telemetry bloat"
+
+[[terms]]
+term = "AnalyticsClient"
+replacement = "offline deterministic CLI"
+reason = "v2 forbids analytics telemetry bloat"
+
+[[terms]]
+term = "ErrorTracker"
+replacement = "typed ChipdocError propagation"
+reason = "v2 forbids Sentry error tracker bloat"

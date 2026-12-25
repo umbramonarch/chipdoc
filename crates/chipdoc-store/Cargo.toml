@@ -1,0 +1,22 @@
+[package]
+name = "chipdoc-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Out-of-tree atomic BLAKE3-fingerprinted storage backends (SQLite FTS5 vs JSON+TSV) and benchmarks"
+
+[dependencies]
+blake3.workspace = true
+chipdoc-contracts = { path = "../chipdoc-contracts" }
+memchr.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

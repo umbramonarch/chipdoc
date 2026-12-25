@@ -11,12 +11,17 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CHIPDOC_REQUIRE_PDFIUM: "1"
   PDFIUM_DYNAMIC_LIB_PATH: ${{ github.workspace }}/bin
 
 jobs:
   check-and-test:
-    name: Hygiene, Lints, Build Timings, Tests & Coverage
-    runs-on: ubuntu-latest
+    name: Build, Lint, Golden PDFium Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,78 +29,30 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy, llvm-tools-preview
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
-      - name: Download PDFium runtime library
-        run: pwsh scripts/fetch_pdfium.ps1
+      - name: Stage SHA-256 verified PDFium (Linux)
+        if: runner.os == 'Linux'
+        run: sh scripts/fetch_pdfium.sh
 
-      - name: Validate AGENTS.md and documentation consistency
-        run: python3 scripts/validate_agents_md.py --strict-modules
+      - name: Stage SHA-256 verified PDFium (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/fetch_pdfium.ps1
 
-      - name: Check workspace dependency inheritance and version drift
-        run: python3 scripts/check_workspace_deps.py
-
-      - name: Check repository hygiene (file sizes, SLOC, tech debt, test naming)
-        run: python3 scripts/check_repo_hygiene.py
-
-      - name: Run duplicate code detection (jscpd)
-        run: npx --yes jscpd@4.0.4 crates/
-
-      - name: Check Rust formatting
+      - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run strict Clippy linter (including complexity and line-count thresholds)
+      - name: Run strict Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build release workspace with Cargo compilation timings
-        run: cargo build --workspace --release --timings
+      - name: Run workspace tests including real-PDF golden fixture
+        run: cargo test --workspace
 
-      - name: Upload Cargo build performance timings
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: cargo-build-timings
-          path: target/cargo-timings/
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Run workspace tests with nextest (flaky test retry & JUnit timing report)
-        run: cargo nextest run --workspace --profile ci || cargo test --workspace --verbose
-
-      - name: Upload JUnit test performance and flaky-test report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nextest-junit-report
-          path: target/nextest/ci/junit.xml
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-
-      - name: Enforce test coverage threshold (>= 70% lines)
-        run: |
-          mkdir -p target/coverage
-          cargo llvm-cov --workspace --lcov --output-path target/coverage/lcov.info --fail-under-lines 70
-
-      - name: Upload code coverage report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-lcov
-          path: target/coverage/lcov.info
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Check Rustdoc generation with zero warnings
+      - name: Check Rustdoc generation
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps
-

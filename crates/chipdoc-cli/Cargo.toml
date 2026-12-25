@@ -3,26 +3,21 @@ name = "chipdoc-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-authors.workspace = true
-repository.workspace = true
-description = "CLI tool to convert technical and embedded PDFs into grep-ready Agent Documentation Bundles"
+description = "Offline deterministic CLI for SVD-first and PDFium-verified hardware silicon truth"
 
 [[bin]]
 name = "chipdoc"
 path = "src/main.rs"
 
-[features]
-default = ["telemetry"]
-telemetry = ["chipdoc-core/telemetry"]
-
 [dependencies]
 anyhow.workspace = true
-chipdoc-core = { path = "../chipdoc-core" }
+chipdoc-contracts = { path = "../chipdoc-contracts" }
+chipdoc-pdf = { path = "../chipdoc-pdf" }
+chipdoc-store = { path = "../chipdoc-store" }
+chipdoc-svd = { path = "../chipdoc-svd" }
 clap.workspace = true
-log.workspace = true
-regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]
 workspace = true
-

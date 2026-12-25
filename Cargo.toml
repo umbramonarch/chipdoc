@@ -1,41 +1,50 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/chipdoc-core",
+    "crates/chipdoc-contracts",
+    "crates/chipdoc-svd",
+    "crates/chipdoc-pdf",
+    "crates/chipdoc-store",
     "crates/chipdoc-cli",
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["anas.alshaer"]
 repository = "https://github.com/umbramonarch/chipdoc"
-description = "Convert technical and embedded PDFs (datasheets, TRMs) into grep-ready Agent Documentation Bundles"
+description = "SVD-first and PDFium-verified hardware register, pin-mux, electrical, and errata store for embedded engineering"
 
 [workspace.dependencies]
 anyhow = "1.0"
+blake3 = "1.5"
 clap = { version = "4.5", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-log = "0.4"
 memchr = "2.7"
-pdfium-render = { version = "0.8", features = ["thread_safe", "image_025"] }
+pdfium-render = { version = "0.8", features = ["thread_safe"] }
+proptest = "1.6"
 rayon = "1.10"
 regex = "1.11"
+roxmltree = "0.20"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 
 [workspace.lints.rust]
-unsafe_code = "deny"
-unused_extern_crates = "warn"
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
-cognitive_complexity = "warn"
-too_many_lines = "warn"
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
 
 [profile.release]
 opt-level = 3

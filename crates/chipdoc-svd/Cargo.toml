@@ -1,0 +1,14 @@
+[package]
+name = "chipdoc-svd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust CMSIS-SVD 1.1-1.3 XML parser producing canonical chipdoc-contracts register definitions"
+
+[dependencies]
+chipdoc-contracts = { path = "../chipdoc-contracts" }
+roxmltree.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

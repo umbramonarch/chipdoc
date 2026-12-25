@@ -1,0 +1,11 @@
+{
+  "device_id": "golden_mcu",
+  "verdict": "verified",
+  "min_score": 90,
+  "expected_register": "GPIO_ICR",
+  "expected_offset": 1052,
+  "expected_woclr_field": "IC",
+  "expected_pins": ["PA0", "PA1"],
+  "expected_electrical_symbols": ["VDD", "IDD"],
+  "expected_errata_count": 1
+}

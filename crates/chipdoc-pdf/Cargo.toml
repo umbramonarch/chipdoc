@@ -1,0 +1,21 @@
+[package]
+name = "chipdoc-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PDFium geometric extractor for pin-mux, electrical, errata, and PDF-only register manuals"
+
+[dependencies]
+chipdoc-contracts = { path = "../chipdoc-contracts" }
+pdfium-render.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+chipdoc-svd = { path = "../chipdoc-svd" }
+
+[lints]
+workspace = true

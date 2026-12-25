@@ -1,43 +1,31 @@
-# Rust / Cargo build, coverage & profiling artifacts
+.audit/
+decisions.tsv
 /target/
 **/*.rs.bk
 *.profraw
 *.profdata
 lcov.info
-cobertura.xml
-flamegraph.svg
-perf.data*
-
-# Runtime PDFium shared libraries
 /bin/*.dll
 /bin/*.so
 /bin/*.dylib
+/bin/*.sha256
 /pdfium.dll
 /libpdfium.so
 /libpdfium.dylib
-
-# Local PDF test corpus (keep README.md tracked)
 /samples/*
-!/samples/README.md
-
-# Generated Agent Documentation Bundles & local telemetry sinks
 /output/
 /out/
 /.chipdoc/
-
-# Python cache
 __pycache__/
 *.py[cod]
-.pytest_cache/
-.ruff_cache/
-
-# Environment & IDE
 .env
 .env.*
-!.env.example
 .vscode/
 .idea/
 *.swp
 *.log
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 .DS_Store
 Thumbs.db

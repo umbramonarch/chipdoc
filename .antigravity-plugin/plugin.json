@@ -1,0 +1,7 @@
+{
+  "name": "chipdoc",
+  "version": "0.1.0",
+  "description": "Dema 5-Layer Inverse Pyramid guardrails for chipdoc",
+  "skills": "skills/",
+  "hooks": "hooks/hooks.json"
+}

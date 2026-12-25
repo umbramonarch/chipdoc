@@ -1,0 +1,5 @@
+#!/bin/sh
+if command -v dema >/dev/null 2>&1; then
+  exec dema commit-msg "$1"
+fi
+exec cargo run --quiet --bin dema -- commit-msg "$1"

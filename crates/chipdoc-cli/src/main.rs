@@ -1,36 +1,57 @@
 use anyhow::{Context, Result};
-use chipdoc_core::features::FeatureFlags;
-use chipdoc_core::logging::{init_global_logger, LogFormat};
-use chipdoc_core::model::ConvertConfig;
-use chipdoc_core::pdf_loader::parse_page_range_expr;
-use chipdoc_core::profile::{load_calibration_probe, CalibrationStatus, DocProfile};
-use chipdoc_core::query::{
-    parallel_bundle_search, query_figures_formatted, query_pages_formatted,
-    query_registers_formatted, query_sections_formatted, query_tables_formatted_with_filter,
-    query_xref_formatted, resolve_bundles, scan_workspace_status,
+use chipdoc_contracts::{
+    device_bundle_json_schema, merge_sources, query_response_json_schema, DeviceBundle, MergeInput,
+    SCHEMA_VERSION,
 };
-use chipdoc_core::{calibrate_bundle_with_features, convert_pdf, inspect_pdf};
-use clap::{Parser, Subcommand};
+use chipdoc_pdf::extract_pdf_device;
+use chipdoc_store::{
+    compute_blake3_file, default_store_root, run_storage_benchmark, sanitize_device_id,
+    DeviceStore, JsonTsvStore, SqliteStore, StorageBackend,
+};
+use chipdoc_svd::parse_svd_xml;
+use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BackendArg {
+    Sqlite,
+    JsonTsv,
+}
+
+impl From<BackendArg> for StorageBackend {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Sqlite => Self::Sqlite,
+            BackendArg::JsonTsv => Self::JsonTsv,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
     name = "chipdoc",
     version,
-    about = "Agent Document Intelligence CLI: convert, index, and query technical PDFs (datasheets, TRMs, errata)"
+    about = "SVD-first and PDFium-verified hardware silicon truth CLI (out-of-tree store, zero telemetry)"
 )]
 struct Cli {
-    /// Optional directory containing pdfium.dll / libpdfium.so / libpdfium.dylib
+    /// Out-of-tree storage root directory (defaults to OS local app data or CHIPDOC_STORE_DIR).
+    #[arg(long, global = true)]
+    store_dir: Option<PathBuf>,
+
+    /// Storage backend selection (`sqlite` or `json-tsv`).
+    #[arg(long, global = true, value_enum, default_value_t = BackendArg::Sqlite)]
+    backend: BackendArg,
+
+    /// Optional directory containing pdfium.dll, libpdfium.so, or libpdfium.dylib.
     #[arg(long, global = true)]
     pdfium_dir: Option<PathBuf>,
 
-    /// Runtime feature flag overrides (e.g. `+strict_table_grid,-visual_bitbox_dedup`)
-    #[arg(long, global = true, allow_hyphen_values = true)]
-    features: Option<String>,
-
-    /// Structured log output format (`compact`, `json`, or `kv`)
+    /// Emit strict schema-versioned JSON output.
     #[arg(long, global = true)]
-    log_format: Option<String>,
+    json: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -38,787 +59,589 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Convert one or more PDF files into Hierarchical Agent Documentation Bundles
-    Convert {
-        /// Input PDF file path(s)
-        #[arg(required = true)]
-        inputs: Vec<PathBuf>,
-
-        /// Output root directory (each PDF creates `<out>/<pdf_stem>/`)
-        #[arg(short, long, default_value = "output")]
-        out: PathBuf,
-
-        /// Optional 1-based page range filter (e.g. `1-20,41,562-565`)
+    /// Ingest a CMSIS-SVD XML file and/or one or more PDF manuals into the out-of-tree store.
+    #[command(visible_alias = "ensure")]
+    Ingest {
         #[arg(long)]
-        pages: Option<String>,
-
-        /// Also emit a single merged `<pdf_stem>.md` file alongside `sections/*.md`
+        device: Option<String>,
         #[arg(long)]
-        single_file: bool,
-
-        /// Skip rendering cropped figure PNGs to `assets/figures/`
+        svd: Option<PathBuf>,
         #[arg(long)]
-        no_figures: bool,
-
-        /// Index figure bounding boxes in `figures.tsv` immediately and defer PNG rasterization until requested
-        #[arg(long)]
-        lazy_figures: bool,
-
-        /// Force reconversion even when an up-to-date bundle already exists in `<out>`
+        pdf: Vec<PathBuf>,
         #[arg(long)]
         force: bool,
-
-        /// Do not automatically add `<out>/` to `.claudeignore`
-        #[arg(long)]
-        no_claudeignore: bool,
-
-        /// DPI resolution for rendering cropped figure PNGs
-        #[arg(long, default_value_t = 200.0)]
-        dpi: f32,
     },
 
-    /// Ensure one or more PDFs are converted and cached (fast no-op if up to date)
-    Ensure {
-        /// Input PDF file path(s)
-        #[arg(required = true)]
-        inputs: Vec<PathBuf>,
+    /// List all indexed devices, BLAKE3 hashes, counts, and calibration verdicts.
+    Status,
 
-        /// Output root directory
-        #[arg(short, long, default_value = "output")]
-        out: PathBuf,
-
-        /// Defer figure PNG rendering until requested via `chipdoc figure --render`
-        #[arg(long)]
-        lazy_figures: bool,
-    },
-
-    /// Inspect calibration diagnostics or apply a DocProfile to rebuild a bundle from cached IR in <150ms
-    Calibrate {
-        /// Target bundle directory (e.g. `output/<stem>`)
-        bundle: PathBuf,
-
-        /// Display the compact calibration diagnostic probe
-        #[arg(long)]
-        show_probe: bool,
-
-        /// Inline JSON `DocProfile` string to apply
-        #[arg(long)]
-        profile_json: Option<String>,
-
-        /// Path to a JSON `DocProfile` file to apply
-        #[arg(long)]
-        profile_file: Option<PathBuf>,
-
-        /// Accept current default extraction as verified without custom rules
-        #[arg(long)]
-        accept_defaults: bool,
-    },
-
-    /// Show converted bundles and unconverted PDFs in the workspace
-    Status {
-        /// Workspace or output directory to scan
-        #[arg(default_value = ".")]
-        workspace: PathBuf,
-
-        /// Emit a single-block compact summary (ideal for SessionStart hooks)
-        #[arg(long)]
-        compact: bool,
-    },
-
-    /// Inspect a PDF's metadata, Table of Contents, and geometric object counts
-    Inspect {
-        /// Input PDF file path
-        input: PathBuf,
-
-        /// Optional 1-based page range filter (e.g. `1-10`)
-        #[arg(long)]
-        pages: Option<String>,
-
-        /// Maximum TOC entries to display
-        #[arg(long, default_value_t = 40)]
-        max_toc: usize,
-    },
-
-    /// Look up registers and bitfields by name (`FSUB_0`, `GPIO.FSUB_0`), bitfield, or hex offset (`0x400`, `400h`)
+    /// Query registers by name, peripheral.reg, field, hex offset/address, or on_write semantics.
     Reg {
-        /// Either `<query>` (searches all bundles in `./output`) or `<bundle_dir>` followed by `<query>`
-        arg1: String,
-
-        /// Optional `<query>` when `arg1` is a bundle path
-        arg2: Option<String>,
-
-        /// Explicit bundle or root directory to search
-        #[arg(short, long)]
-        bundle: Option<PathBuf>,
-
-        /// Maximum register cards to return
-        #[arg(short, long, default_value_t = 10)]
-        limit: usize,
-
-        /// Truncate long bitfield descriptions for minimal token usage
+        #[arg(default_value = "")]
+        query: String,
         #[arg(long)]
-        compact: bool,
+        device: Option<String>,
+        #[arg(long)]
+        on_write: Option<String>,
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
     },
 
-    /// Search tables by caption, column, or ID and optionally display the Markdown table inline
-    Table {
-        /// Either `<query>` or `<bundle_dir>` followed by `<query>`
-        arg1: String,
-
-        /// Optional `<query>` when `arg1` is a bundle path
-        arg2: Option<String>,
-
-        /// Explicit bundle or root directory to search
-        #[arg(short, long)]
-        bundle: Option<PathBuf>,
-
-        /// Print the reconstructed Markdown table rows inline
+    /// Query pin-mux alternate-function rows by pin name, signal, or peripheral.
+    #[command(visible_alias = "mux")]
+    Pin {
+        #[arg(default_value = "")]
+        query: String,
         #[arg(long)]
-        show: bool,
+        device: Option<String>,
+        #[arg(short, long, default_value_t = 25)]
+        limit: usize,
+    },
 
-        /// Maximum rows to display per inline Markdown table
-        #[arg(long, default_value_t = 35)]
-        max_rows: usize,
-
-        /// Filter displayed table rows by case-insensitive substring or regex pattern
+    /// Query extracted datasheet tables by caption, category, or column header.
+    Table {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
         #[arg(long)]
         row_filter: Option<String>,
-
-        /// Maximum matching tables to list
+        #[arg(long)]
+        show: bool,
         #[arg(short, long, default_value_t = 15)]
         limit: usize,
     },
 
-    /// List or read chapter/section shards by section number (`10.3`), slug (`gpio`), or keyword
-    Section {
-        /// Optional `<query>` or `<bundle_dir>` followed by `<query>`
+    /// Query electrical characteristic parameters.
+    Electrical {
         #[arg(default_value = "")]
-        arg1: String,
-
-        /// Optional `<query>` when `arg1` is a bundle path
-        arg2: Option<String>,
-
-        /// Explicit bundle or root directory to search
-        #[arg(short, long)]
-        bundle: Option<PathBuf>,
-
-        /// Maximum Markdown lines to preview when a section matches (0 = list metadata only)
-        #[arg(long, default_value_t = 100)]
-        max_lines: usize,
-    },
-
-    /// Extract Markdown blocks corresponding to 1-based original PDF page numbers (e.g. `564` or `564-565`)
-    Page {
-        /// Either `<page_expr>` (if only 1 bundle exists) or `<bundle_dir>` followed by `<page_expr>`
-        arg1: String,
-
-        /// Optional `<page_expr>` when `arg1` is a bundle path
-        arg2: Option<String>,
-
-        /// Explicit bundle directory
-        #[arg(short, long)]
-        bundle: Option<PathBuf>,
-
-        /// Maximum lines to print
-        #[arg(long, default_value_t = 120)]
-        max_lines: usize,
-    },
-
-    /// Traverse the Hardware Cross-Reference Graph (`index/xref.tsv`) for a peripheral, register, pin, or symbol
-    #[command(visible_alias = "explain")]
-    Xref {
-        /// Either `<symbol>` or `<bundle_dir>` followed by `<symbol>`
-        arg1: String,
-
-        /// Optional `<symbol>` when `arg1` is a bundle path
-        arg2: Option<String>,
-
-        /// Explicit bundle or root directory to search
-        #[arg(short, long)]
-        bundle: Option<PathBuf>,
-
-        /// Maximum cross-reference edges to print per bundle
-        #[arg(short, long, default_value_t = 30)]
-        limit: usize,
-    },
-
-    /// Search detected figures and optionally render cropped PNGs on demand (`--render <pdf>`)
-    Figure {
-        /// Either `<query>` or `<bundle_dir>` followed by `<query>`
-        #[arg(default_value = "")]
-        arg1: String,
-
-        /// Optional `<query>` when `arg1` is a bundle path
-        arg2: Option<String>,
-
-        /// Explicit bundle or root directory to search
-        #[arg(short, long)]
-        bundle: Option<PathBuf>,
-
-        /// Source PDF path to render cropped PNGs on demand (when converted with `--lazy-figures`)
+        query: String,
         #[arg(long)]
-        render: Option<PathBuf>,
-
-        /// DPI resolution for on-demand figure rendering
-        #[arg(long, default_value_t = 200.0)]
-        dpi: f32,
-
-        /// Maximum figures to list
+        device: Option<String>,
         #[arg(short, long, default_value_t = 25)]
         limit: usize,
     },
 
-    /// Parallel SIMD + Regex search across one or all generated Agent Documentation Bundles
+    /// Query silicon errata advisories and hardware cautions.
+    Errata {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(short, long, default_value_t = 25)]
+        limit: usize,
+    },
+
+    /// Full-text 1-turn search across registers, pins, electrical rows, tables, and errata.
     Search {
-        /// Either `<pattern>` (searches `./output`) or `<bundle_or_root_dir>` followed by `<pattern>`
-        arg1: String,
-
-        /// Optional `<pattern>` when `arg1` is a bundle or root directory
-        arg2: Option<String>,
-
-        /// Explicit bundle or root directory to search
+        query: String,
+        #[arg(long)]
+        device: Option<String>,
         #[arg(short, long)]
-        bundle: Option<PathBuf>,
-
-        /// Filter search target (`all`, `registers`, `tables`, `figures`, `xref`, `sections`)
-        #[arg(short, long, default_value = "all")]
-        kind: String,
-
-        /// Case-insensitive matching
-        #[arg(short, long)]
-        ignore_case: bool,
-
-        /// Maximum matches to print per category
+        kind: Option<String>,
         #[arg(short, long, default_value_t = 25)]
         limit: usize,
+    },
 
-        /// Truncate long lines for minimal token usage
-        #[arg(long)]
-        compact: bool,
+    /// Show the SVD-vs-PDF and register-density calibration oracle report for a device.
+    #[command(visible_alias = "calibrate")]
+    Verify { device: String },
+
+    /// Benchmark SQLite (FTS5 + STRICT) vs schema-versioned JSON+TSV across ingested devices.
+    BenchStore {
+        #[arg(long, default_value_t = 50)]
+        iterations: usize,
+    },
+
+    /// Export JSON Schema (Draft 2020-12) for DeviceBundle or query response envelopes.
+    Schema {
+        #[arg(long, default_value = "bundle")]
+        target: String,
     },
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    if let Some(ref fmt) = cli.log_format {
-        std::env::set_var("CHIPDOC_LOG_FORMAT", fmt);
-    }
-    let logger = init_global_logger();
-    let active_flags = FeatureFlags::from_env_and_overrides(cli.features.as_deref());
-    let resolved_format = cli
-        .log_format
-        .as_deref()
-        .map(LogFormat::from_str_lossy)
-        .unwrap_or_else(|| logger.format());
-    log::debug!(
-        target: "chipdoc::cli",
-        "Initialized CLI (log_format={}, features={:?})",
-        resolved_format,
-        active_flags.as_map()
-    );
+#[derive(Debug, Serialize)]
+struct QueryEnvelope<T: Serialize> {
+    schema_version: u32,
+    backend: &'static str,
+    query: String,
+    elapsed_us: u64,
+    count: usize,
+    results: Vec<T>,
+}
 
-    match cli.command {
-        Commands::Convert {
-            inputs,
-            out,
-            pages,
-            single_file,
-            no_figures,
-            lazy_figures,
-            force,
-            no_claudeignore,
-            dpi,
-        } => {
-            let page_filter = match pages {
-                Some(ref expr) => Some(parse_page_range_expr(expr)?),
-                None => None,
-            };
-
-            for input_pdf in inputs {
-                println!("==> Converting '{}' ...", input_pdf.display());
-                let cfg = ConvertConfig {
-                    input_pdf: input_pdf.clone(),
-                    output_root: out.clone(),
-                    page_filter: page_filter.clone(),
-                    single_file,
-                    render_figures: !no_figures,
-                    lazy_figures,
-                    force,
-                    update_claudeignore: !no_claudeignore,
-                    figure_dpi: dpi,
-                    pdfium_lib_dir: cli.pdfium_dir.clone(),
-                    feature_overrides: cli.features.clone(),
-                };
-
-                let bundle = convert_pdf(&cfg)
-                    .with_context(|| format!("Failed to convert '{}'", input_pdf.display()))?;
-
-                print_conversion_summary(&bundle);
-            }
-        }
-
-        Commands::Ensure {
-            inputs,
-            out,
-            lazy_figures,
-        } => {
-            handle_ensure(
-                &inputs,
-                &out,
-                lazy_figures,
-                cli.pdfium_dir.clone(),
-                cli.features.clone(),
-            )?;
-        }
-
-        Commands::Calibrate {
-            bundle,
-            show_probe,
-            profile_json,
-            profile_file,
-            accept_defaults,
-        } => {
-            handle_calibrate(
-                &bundle,
-                show_probe,
-                profile_json.as_deref(),
-                profile_file.as_deref(),
-                accept_defaults,
-                cli.features.as_deref(),
-            )?;
-        }
-
-        Commands::Status { workspace, compact } => {
-            handle_status(&workspace, compact);
-        }
-
-        Commands::Inspect {
-            input,
-            pages,
-            max_toc,
-        } => {
-            handle_inspect(&input, pages.as_deref(), max_toc, cli.pdfium_dir.as_deref())?;
-        }
-
-        Commands::Reg {
-            arg1,
-            arg2,
-            bundle,
-            limit,
-            compact,
-        } => {
-            let (bundles, query) =
-                resolve_target_and_query(&arg1, arg2.as_deref(), bundle.as_deref())?;
-            let out = query_registers_formatted(&bundles, &query, limit, compact)?;
-            print!("{out}");
-        }
-
-        Commands::Table {
-            arg1,
-            arg2,
-            bundle,
-            show,
-            max_rows,
-            row_filter,
-            limit,
-        } => {
-            let (bundles, query) =
-                resolve_target_and_query(&arg1, arg2.as_deref(), bundle.as_deref())?;
-            let out = query_tables_formatted_with_filter(
-                &bundles,
-                &query,
-                show,
-                max_rows,
-                limit,
-                row_filter.as_deref(),
-            )?;
-            print!("{out}");
-        }
-
-        Commands::Section {
-            arg1,
-            arg2,
-            bundle,
-            max_lines,
-        } => {
-            let (bundles, query) =
-                resolve_target_and_query(&arg1, arg2.as_deref(), bundle.as_deref())?;
-            let out = query_sections_formatted(&bundles, &query, max_lines)?;
-            print!("{out}");
-        }
-
-        Commands::Page {
-            arg1,
-            arg2,
-            bundle,
-            max_lines,
-        } => {
-            let (bundles, page_expr) =
-                resolve_target_and_query(&arg1, arg2.as_deref(), bundle.as_deref())?;
-            handle_page_query(&bundles, &page_expr, max_lines)?;
-        }
-
-        Commands::Xref {
-            arg1,
-            arg2,
-            bundle,
-            limit,
-        } => {
-            let (bundles, symbol) =
-                resolve_target_and_query(&arg1, arg2.as_deref(), bundle.as_deref())?;
-            let out = query_xref_formatted(&bundles, &symbol, limit)?;
-            print!("{out}");
-        }
-
-        Commands::Figure {
-            arg1,
-            arg2,
-            bundle,
-            render,
-            dpi,
-            limit,
-        } => {
-            let (bundles, query) =
-                resolve_target_and_query(&arg1, arg2.as_deref(), bundle.as_deref())?;
-            let out = query_figures_formatted(
-                &bundles,
-                &query,
-                render.as_deref(),
-                dpi,
-                cli.pdfium_dir.as_deref(),
-                limit,
-            )?;
-            print!("{out}");
-        }
-
-        Commands::Search {
-            arg1,
-            arg2,
-            bundle,
-            kind,
-            ignore_case,
-            limit,
-            compact,
-        } => {
-            let (bundles, pattern) =
-                resolve_target_and_query(&arg1, arg2.as_deref(), bundle.as_deref())?;
-            let out =
-                parallel_bundle_search(&bundles, &pattern, &kind, ignore_case, limit, compact)?;
-            print!("{out}");
-        }
-    }
-
+fn emit_json<T: Serialize>(value: &T) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    println!("{text}");
     Ok(())
 }
 
-fn handle_ensure(
-    inputs: &[PathBuf],
-    out: &Path,
-    lazy_figures: bool,
-    pdfium_dir: Option<PathBuf>,
-    features: Option<String>,
-) -> Result<()> {
-    for input_pdf in inputs {
-        let mut cfg = ConvertConfig::new(input_pdf.clone(), out.to_path_buf());
-        cfg.lazy_figures = lazy_figures;
-        cfg.pdfium_lib_dir = pdfium_dir.clone();
-        cfg.feature_overrides = features.clone();
-
-        let bundle = convert_pdf(&cfg)
-            .with_context(|| format!("Failed to ensure '{}'", input_pdf.display()))?;
-        let mode_tag = if bundle.sanity.cache_hit {
-            "cached"
-        } else {
-            "converted"
-        };
-        let cal_tag = bundle.sanity.calibration_status.as_tag();
-        println!(
-            "[{mode_tag}, {cal_tag}] {} -> {} ({} pp, {} regs, {} tables, {} xrefs in {}ms)",
-            input_pdf.display(),
-            bundle.bundle_dir.display(),
-            bundle.sanity.converted_pages,
-            bundle.sanity.registers_indexed,
-            bundle.sanity.tables_extracted,
-            bundle.sanity.xrefs_indexed,
-            bundle.sanity.elapsed_ms,
-        );
-        if !bundle.sanity.cache_hit
-            && bundle.sanity.calibration_status == CalibrationStatus::NeedsCalibration
-        {
-            if let Some(probe) = load_calibration_probe(&bundle.bundle_dir) {
-                print!("{}", probe.format_compact());
-            }
-        }
+fn open_store(store_root: &Path, backend: StorageBackend) -> Box<dyn DeviceStore> {
+    match backend {
+        StorageBackend::Sqlite => Box::new(SqliteStore::new(store_root)),
+        StorageBackend::JsonTsv => Box::new(JsonTsvStore::new(store_root)),
     }
-    Ok(())
 }
 
-fn handle_calibrate(
-    bundle_arg: &Path,
-    show_probe: bool,
-    profile_json: Option<&str>,
-    profile_file: Option<&Path>,
-    accept_defaults: bool,
-    feature_overrides: Option<&str>,
-) -> Result<()> {
-    let resolved = resolve_bundles(bundle_arg)?;
-    let bundle_dir = resolved
-        .first()
-        .context("No bundle directory resolved for calibrate")?;
+fn infer_device_id(explicit: Option<&str>, svd: Option<&Path>, pdfs: &[PathBuf]) -> Result<String> {
+    if let Some(raw) = explicit {
+        return sanitize_device_id(raw).map_err(Into::into);
+    }
+    let stem = svd
+        .and_then(|p| p.file_stem())
+        .or_else(|| pdfs.first().and_then(|p| p.file_stem()))
+        .and_then(|s| s.to_str())
+        .context("provide --device, --svd, or at least one --pdf")?;
+    let cleaned = stem
+        .trim_end_matches("_datasheet")
+        .trim_end_matches("_trm")
+        .trim_end_matches("_userguide");
+    sanitize_device_id(cleaned).map_err(Into::into)
+}
 
-    if show_probe || (profile_json.is_none() && profile_file.is_none() && !accept_defaults) {
-        if let Some(probe) = load_calibration_probe(bundle_dir) {
-            print!("{}", probe.format_compact());
+fn handle_ingest(
+    store: &dyn DeviceStore,
+    device_opt: Option<&str>,
+    svd_path: Option<&Path>,
+    pdfs: &[PathBuf],
+    force: bool,
+    pdfium_dir: Option<&Path>,
+    as_json: bool,
+) -> Result<()> {
+    if svd_path.is_none() && pdfs.is_empty() {
+        anyhow::bail!("ingest requires --svd and/or at least one --pdf");
+    }
+    let start = Instant::now();
+    let device_id = infer_device_id(device_opt, svd_path, pdfs)?;
+
+    let mut expected_hashes = Vec::new();
+    if let Some(sp) = svd_path {
+        let (hash, _) = compute_blake3_file(sp)?;
+        let fname = sp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("device.svd")
+            .to_owned();
+        expected_hashes.push((fname, hash));
+    }
+    let mut pdf_hashes = Vec::with_capacity(pdfs.len());
+    for pp in pdfs {
+        let (hash, sz) = compute_blake3_file(pp)?;
+        let fname = pp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("manual.pdf")
+            .to_owned();
+        expected_hashes.push((fname, hash.clone()));
+        pdf_hashes.push((hash, sz));
+    }
+
+    if !force && store.is_up_to_date(&device_id, &expected_hashes)? {
+        let existing = store.get_bundle(&device_id)?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if as_json {
+            emit_json(&serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "backend": store.backend().as_str(),
+                "cache_hit": true,
+                "elapsed_ms": elapsed_ms,
+                "device_id": device_id,
+                "calibration": existing.calibration,
+            }))?;
         } else {
             println!(
-                "[calibrated] Bundle `{}` has no pending calibration probe.",
-                bundle_dir.display()
+                "[cached] {} ({}) score={}/100 verdict={} in {:.1}ms",
+                device_id,
+                store.backend().as_str(),
+                existing.calibration.score,
+                existing.calibration.verdict.as_str(),
+                elapsed_ms
             );
         }
         return Ok(());
     }
 
-    let profile: DocProfile = if let Some(json_str) = profile_json {
-        serde_json::from_str(json_str).context("Invalid --profile-json payload")?
-    } else if let Some(file_path) = profile_file {
-        let raw = std::fs::read_to_string(file_path)
-            .with_context(|| format!("Failed to read profile file '{}'", file_path.display()))?;
-        serde_json::from_str(&raw).context("Invalid JSON in --profile-file")?
-    } else {
-        DocProfile::default()
-    };
-
-    let updated =
-        calibrate_bundle_with_features(bundle_dir, profile, accept_defaults, feature_overrides)?;
-    println!(
-        "[calibrated] {} ({} pp, {} regs / {} bitfields, {} tables, {} xrefs in {}ms)",
-        updated.bundle_dir.display(),
-        updated.sanity.converted_pages,
-        updated.sanity.registers_indexed,
-        updated.sanity.bitfields_indexed,
-        updated.sanity.tables_extracted,
-        updated.sanity.xrefs_indexed,
-        updated.sanity.elapsed_ms,
-    );
-    Ok(())
-}
-
-fn handle_status(workspace: &Path, compact: bool) {
-    let st = scan_workspace_status(workspace);
-    if compact {
-        if st.bundles.is_empty() && st.unconverted_pdfs.is_empty() {
-            return;
+    let svd_data = match svd_path {
+        Some(sp) => {
+            let (hash, sz) = compute_blake3_file(sp)?;
+            let xml = fs::read_to_string(sp)
+                .with_context(|| format!("failed reading SVD '{}'", sp.display()))?;
+            let fname = sp
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("device.svd");
+            Some(parse_svd_xml(&xml, fname, hash, sz)?)
         }
-        if !st.bundles.is_empty() {
-            let items: Vec<String> = st
-                .bundles
-                .iter()
-                .map(|b| {
-                    format!(
-                        "`{}` [{}] ({}pp, {} regs, {} tables)",
-                        b.bundle_dir.display(),
-                        b.sanity.calibration_status.as_tag(),
-                        b.metadata.converted_pages,
-                        b.sanity.registers_indexed,
-                        b.sanity.tables_extracted
-                    )
-                })
-                .collect();
-            println!("chipdoc bundles ready: {}", items.join(", "));
-        }
-        if !st.unconverted_pdfs.is_empty() {
-            let pdfs: Vec<String> = st
-                .unconverted_pdfs
-                .iter()
-                .map(|p| format!("`{}`", p.display()))
-                .collect();
-            println!(
-                "unconverted PDFs (run `chipdoc ensure <pdf>` before reading): {}",
-                pdfs.join(", ")
-            );
-        }
-        println!("Prefer 1-turn CLI queries: `chipdoc reg <name|hex>`, `chipdoc table <q> --show`, `chipdoc xref <sym>`, `chipdoc page <N>`.");
-        return;
-    }
-
-    println!("=== chipdoc Workspace Status ({}) ===", workspace.display());
-    if st.bundles.is_empty() {
-        println!("Converted Bundles : (none)");
-    } else {
-        println!("Converted Bundles ({}):", st.bundles.len());
-        for b in &st.bundles {
-            println!(
-                "  [ready, {}] {:<28} | {:>4} pp | {:>4} regs ({:>5} bitfields) | {:>4} tables | {:>5} xrefs | {}",
-                b.sanity.calibration_status.as_tag(),
-                b.metadata.doc_stem,
-                b.metadata.converted_pages,
-                b.sanity.registers_indexed,
-                b.sanity.bitfields_indexed,
-                b.sanity.tables_extracted,
-                b.sanity.xrefs_indexed,
-                b.bundle_dir.display()
-            );
-        }
-    }
-    if !st.unconverted_pdfs.is_empty() {
-        println!("\nUnconverted PDFs ({}):", st.unconverted_pdfs.len());
-        for p in &st.unconverted_pdfs {
-            println!(
-                "  [pending] {} (run `chipdoc ensure \"{}\"`)",
-                p.display(),
-                p.display()
-            );
-        }
-    }
-}
-
-fn handle_inspect(
-    input: &Path,
-    pages: Option<&str>,
-    max_toc: usize,
-    pdfium_dir: Option<&Path>,
-) -> Result<()> {
-    let page_filter = match pages {
-        Some(expr) => Some(parse_page_range_expr(expr)?),
         None => None,
     };
-    let info = inspect_pdf(input, page_filter.as_deref(), pdfium_dir)?;
 
-    println!("=== PDF Inspection: {} ===", info.metadata.file_name);
-    println!(
-        "Title          : {}",
-        info.metadata.title.as_deref().unwrap_or("-")
-    );
-    println!(
-        "Author         : {}",
-        info.metadata.author.as_deref().unwrap_or("-")
-    );
-    println!(
-        "Subject        : {}",
-        info.metadata.subject.as_deref().unwrap_or("-")
-    );
-    println!(
-        "Keywords       : {}",
-        info.metadata.keywords.as_deref().unwrap_or("-")
-    );
-    println!(
-        "Fingerprint    : {} ({} bytes)",
-        info.metadata.source_hash, info.metadata.source_size_bytes
-    );
-    println!(
-        "Pages          : {} (inspected {})",
-        info.metadata.total_pages, info.metadata.converted_pages
-    );
-    println!("Text Spans     : {}", info.total_spans);
-    println!("Grid Segments  : {}", info.total_grid_segments);
-    println!("Vector Boxes   : {}", info.total_graphics);
-    println!("Raster Images  : {}", info.total_images);
-    println!("TOC Bookmarks  : {}", info.toc.len());
-
-    for entry in info.toc.iter().take(max_toc) {
-        let indent = "  ".repeat(entry.level);
-        println!(
-            "  {indent}- {} (pp. {}-{})",
-            entry.title, entry.start_page, entry.end_page
-        );
+    let mut pdf_data = Vec::with_capacity(pdfs.len());
+    for (pp, (hash, sz)) in pdfs.iter().zip(pdf_hashes) {
+        pdf_data.push(extract_pdf_device(pp, hash, sz, pdfium_dir)?);
     }
-    if info.toc.len() > max_toc {
-        println!("  ... ({} more bookmarks)", info.toc.len() - max_toc);
+
+    let bundle = merge_sources(MergeInput {
+        device_id: device_id.clone(),
+        svd: svd_data,
+        pdfs: pdf_data,
+    });
+    store.put_bundle(&bundle)?;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        emit_json(&serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "backend": store.backend().as_str(),
+            "cache_hit": false,
+            "elapsed_ms": elapsed_ms,
+            "device_id": device_id,
+            "calibration": bundle.calibration,
+        }))?;
+    } else {
+        let m = &bundle.calibration.metrics;
+        println!(
+            "[ingested] {} ({}) regs={} (svd={}, pdf={}, merged={}) pins={} elec={} errata={} woclr={} score={}/100 verdict={} in {:.1}ms",
+            device_id,
+            store.backend().as_str(),
+            m.total_registers,
+            m.svd_registers,
+            m.pdf_registers,
+            m.merged_registers,
+            m.pins_extracted,
+            m.electrical_rows,
+            m.errata_items,
+            m.woclr_fields,
+            bundle.calibration.score,
+            bundle.calibration.verdict.as_str(),
+            elapsed_ms
+        );
+        for reason in &bundle.calibration.reasons {
+            println!("  [oracle] {reason}");
+        }
     }
     Ok(())
 }
 
-fn handle_page_query(bundles: &[PathBuf], page_expr: &str, max_lines: usize) -> Result<()> {
-    if bundles.is_empty() {
-        anyhow::bail!("No converted bundle found for page lookup");
-    }
-    let multi = bundles.len() > 1;
-    let mut matched_outputs = Vec::new();
-    for b in bundles {
-        let out = query_pages_formatted(b, page_expr, max_lines)?;
-        if !out.starts_with("No converted section covers page(s)") {
-            if multi {
-                let bname = b.file_name().and_then(|s| s.to_str()).unwrap_or("bundle");
-                matched_outputs.push(format!("=== Bundle: {bname} ===\n{out}"));
+fn run_query_envelope<T: Serialize, F>(
+    store: &dyn DeviceStore,
+    query: &str,
+    f: F,
+) -> Result<QueryEnvelope<T>>
+where
+    F: FnOnce() -> Result<Vec<T>, chipdoc_store::StoreError>,
+{
+    let start = Instant::now();
+    let results = f()?;
+    let elapsed_us = start.elapsed().as_micros() as u64;
+    Ok(QueryEnvelope {
+        schema_version: SCHEMA_VERSION,
+        backend: store.backend().as_str(),
+        query: query.to_owned(),
+        elapsed_us,
+        count: results.len(),
+        results,
+    })
+}
+
+fn dispatch_query_command(store: &dyn DeviceStore, command: Commands, as_json: bool) -> Result<()> {
+    match command {
+        Commands::Reg {
+            query,
+            device,
+            on_write,
+            limit,
+        } => {
+            let env = run_query_envelope(store, &query, || {
+                store.query_registers(device.as_deref(), &query, on_write.as_deref(), limit)
+            })?;
+            if as_json {
+                emit_json(&env)?;
             } else {
-                matched_outputs.push(out);
+                for r in &env.results {
+                    let page_s = r
+                        .pdf_page
+                        .map(|p| format!("p.{p}"))
+                        .unwrap_or_else(|| "-".to_owned());
+                    let abs_s = r
+                        .abs_addr
+                        .map(|a| format!("0x{a:08x}"))
+                        .unwrap_or_else(|| "-".to_owned());
+                    println!(
+                        "[{}] {}.{} off=0x{:x} abs={} {} on_write={} src={} {} errata={:?} ({} fields)",
+                        r.device_id,
+                        r.peripheral,
+                        r.register,
+                        r.offset,
+                        abs_s,
+                        r.sw_access.as_str(),
+                        r.on_write.as_str(),
+                        r.source.as_str(),
+                        page_s,
+                        r.errata_refs,
+                        r.fields.len()
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Pin {
+            query,
+            device,
+            limit,
+        } => {
+            let env = run_query_envelope(store, &query, || {
+                store.query_pins(device.as_deref(), &query, limit)
+            })?;
+            if as_json {
+                emit_json(&env)?;
+            } else {
+                for p in &env.results {
+                    let afs: Vec<String> = p
+                        .pin
+                        .alt_functions
+                        .iter()
+                        .map(|af| format!("{}:{}", af.mux_slot, af.signal_name))
+                        .collect();
+                    println!(
+                        "[{}] {} (pkg={:?}, type={}, p.{}) -> {}",
+                        p.device_id,
+                        p.pin.pin_name,
+                        p.pin.package_pins,
+                        p.pin.pin_type,
+                        p.pin.pdf_page,
+                        afs.join(", ")
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Table {
+            query,
+            device,
+            category,
+            row_filter,
+            show,
+            limit,
+        } => {
+            let env = run_query_envelope(store, &query, || {
+                store.query_tables(
+                    device.as_deref(),
+                    &query,
+                    category.as_deref(),
+                    row_filter.as_deref(),
+                    limit,
+                )
+            })?;
+            if as_json {
+                emit_json(&env)?;
+            } else {
+                for t in &env.results {
+                    println!(
+                        "[{}] {} {} (pp. {}-{}, {} rows)",
+                        t.device_id,
+                        t.table.id,
+                        t.table.caption,
+                        t.table.page_start,
+                        t.table.page_end,
+                        t.table.rows.len()
+                    );
+                    if show {
+                        println!("  | {} |", t.table.headers.join(" | "));
+                        for row in t.table.rows.iter().take(20) {
+                            println!("  | {} |", row.join(" | "));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        Commands::Electrical {
+            query,
+            device,
+            limit,
+        } => {
+            let env = run_query_envelope(store, &query, || {
+                store.query_electrical(device.as_deref(), &query, limit)
+            })?;
+            if as_json {
+                emit_json(&env)?;
+            } else {
+                for e in &env.results {
+                    println!(
+                        "[{}] {} {} | min={} typ={} max={} {} (p.{})",
+                        e.device_id,
+                        e.row.symbol.as_deref().unwrap_or("-"),
+                        e.row.parameter,
+                        e.row.min.as_deref().unwrap_or("-"),
+                        e.row.typ.as_deref().unwrap_or("-"),
+                        e.row.max.as_deref().unwrap_or("-"),
+                        e.row.unit.as_deref().unwrap_or(""),
+                        e.row.pdf_page
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Errata {
+            query,
+            device,
+            limit,
+        } => {
+            let env = run_query_envelope(store, &query, || {
+                store.query_errata(device.as_deref(), &query, limit)
+            })?;
+            if as_json {
+                emit_json(&env)?;
+            } else {
+                for e in &env.results {
+                    println!(
+                        "[{}] {} [{}] {} (p.{})",
+                        e.device_id,
+                        e.item.errata_id,
+                        e.item.severity,
+                        e.item.title,
+                        e.item.pdf_page
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Search {
+            query,
+            device,
+            kind,
+            limit,
+        } => {
+            let env = run_query_envelope(store, &query, || {
+                store.search(device.as_deref(), &query, kind.as_deref(), limit)
+            })?;
+            if as_json {
+                emit_json(&env)?;
+            } else {
+                for h in &env.results {
+                    println!(
+                        "[{}] ({}) {} — {}",
+                        h.device_id, h.kind, h.symbol, h.summary
+                    );
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn handle_status(store: &dyn DeviceStore, store_root: &Path, as_json: bool) -> Result<()> {
+    let devices = store.list_devices()?;
+    if as_json {
+        emit_json(&serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "backend": store.backend().as_str(),
+            "store_root": store_root,
+            "devices": devices,
+        }))
+    } else {
+        println!(
+            "=== chipdoc v2 store ({}, {}) ===",
+            store.backend().as_str(),
+            store_root.display()
+        );
+        for d in &devices {
+            println!(
+                "  {:<18} svd={} regs={:<5} fields={:<6} pins={:<4} elec={:<4} errata={:<3} woclr={:<4} score={:>3}/100 [{}]",
+                d.device_id,
+                d.has_svd,
+                d.registers,
+                d.fields,
+                d.pins,
+                d.electrical_rows,
+                d.errata,
+                d.woclr_fields,
+                d.score,
+                d.verdict.as_str(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn handle_verify(store: &dyn DeviceStore, device: &str, as_json: bool) -> Result<()> {
+    let bundle = store.get_bundle(device)?;
+    if as_json {
+        emit_json(&bundle.calibration)
+    } else {
+        println!(
+            "=== Oracle {} : score={}/100 verdict={} ===",
+            device,
+            bundle.calibration.score,
+            bundle.calibration.verdict.as_str()
+        );
+        for reason in &bundle.calibration.reasons {
+            println!("  - {reason}");
+        }
+        for d in bundle.calibration.discrepancies.iter().take(15) {
+            println!(
+                "  [diff] {}.{} {}: svd={} pdf={} (p.{:?})",
+                d.peripheral, d.register, d.kind, d.svd_value, d.pdf_value, d.pdf_page
+            );
+        }
+        Ok(())
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let store_root = cli.store_dir.unwrap_or_else(default_store_root);
+    let backend: StorageBackend = cli.backend.into();
+    let store = open_store(&store_root, backend);
+
+    match cli.command {
+        Commands::Ingest {
+            device,
+            svd,
+            pdf,
+            force,
+        } => handle_ingest(
+            store.as_ref(),
+            device.as_deref(),
+            svd.as_deref(),
+            &pdf,
+            force,
+            cli.pdfium_dir.as_deref(),
+            cli.json,
+        ),
+        Commands::Status => handle_status(store.as_ref(), &store_root, cli.json),
+        Commands::Verify { device } => handle_verify(store.as_ref(), &device, cli.json),
+        Commands::BenchStore { iterations } => {
+            let devices = store.list_devices()?;
+            let mut bundles: Vec<DeviceBundle> = Vec::with_capacity(devices.len());
+            for dev in &devices {
+                bundles.push(store.get_bundle(&dev.device_id)?);
+            }
+            let report = run_storage_benchmark(&store_root, &bundles, iterations)?;
+            if cli.json {
+                emit_json(&report)
+            } else {
+                println!(
+                    "Benchmark ({} devices, {} regs, {} fields) winner={} — {}",
+                    report.device_count,
+                    report.total_registers,
+                    report.total_fields,
+                    report.winner,
+                    report.rationale
+                );
+                Ok(())
             }
         }
-    }
-    if matched_outputs.is_empty() {
-        println!("No converted section covers page(s) '{page_expr}'.");
-    } else {
-        for out in matched_outputs {
-            print!("{out}");
+        Commands::Schema { target } => {
+            let schema = match target.as_str() {
+                "query" => query_response_json_schema(),
+                _ => device_bundle_json_schema(),
+            };
+            emit_json(&schema)
         }
+        other => dispatch_query_command(store.as_ref(), other, cli.json),
     }
-    Ok(())
-}
-
-/// Supports both `chipdoc <cmd> <bundle_dir> <query>` and `chipdoc <cmd> <query> [-b <bundle_dir>]`.
-fn resolve_target_and_query(
-    arg1: &str,
-    arg2: Option<&str>,
-    explicit_bundle: Option<&Path>,
-) -> Result<(Vec<PathBuf>, String)> {
-    if let Some(b) = explicit_bundle {
-        let bundles = resolve_bundles(b)?;
-        return Ok((bundles, arg1.to_string()));
-    }
-    if let Some(q) = arg2 {
-        let bundles = resolve_bundles(Path::new(arg1))?;
-        return Ok((bundles, q.to_string()));
-    }
-    // Single positional argument: check if arg1 itself is a bundle directory (for `section` / `figure` listing)
-    let p1 = Path::new(arg1);
-    if !arg1.is_empty()
-        && p1.is_dir()
-        && (p1.join("meta.json").exists() || resolve_bundles(p1).is_ok())
-    {
-        let bundles = resolve_bundles(p1)?;
-        return Ok((bundles, String::new()));
-    }
-    let bundles = resolve_bundles(Path::new("."))?;
-    Ok((bundles, arg1.to_string()))
-}
-
-fn print_conversion_summary(bundle: &chipdoc_core::model::ConversionBundle) {
-    let s = &bundle.sanity;
-    let mode_tag = if s.cache_hit {
-        "cached hit"
-    } else {
-        "converted"
-    };
-    println!(
-        "    [ok] Bundle      : {} ({mode_tag})",
-        bundle.bundle_dir.display()
-    );
-    println!("    [ok] Master Index: {}", bundle.index_md_path.display());
-    println!(
-        "    [ok] Pages       : {}/{} in {:.2}s ({} sections)",
-        s.converted_pages,
-        s.total_pages,
-        (s.elapsed_ms as f64) / 1000.0,
-        s.section_files_count
-    );
-    println!(
-        "    [ok] Tables      : {} extracted ({} multi-page continuations stitched)",
-        s.tables_extracted, s.multi_page_tables_stitched
-    );
-    println!(
-        "    [ok] Registers   : {} registers / {} bitfields indexed ({} visual bit-boxes deduplicated)",
-        s.registers_indexed, s.bitfields_indexed, s.visual_bitboxes_deduplicated
-    );
-    println!(
-        "    [ok] Cross-Refs  : {} hardware symbols linked in index/xref.tsv",
-        s.xrefs_indexed
-    );
-    println!(
-        "    [ok] Figures     : {} detected / {} PNGs rendered ({} floating diagram spans suppressed)",
-        s.figures_detected, s.figures_rendered, s.figure_text_spans_suppressed
-    );
-    println!(
-        "    [ok] Sanity      : {}/100 (~{} tokens, {} header/footer spans stripped)",
-        s.sanity_score, s.estimated_tokens, s.header_footer_spans_stripped
-    );
 }

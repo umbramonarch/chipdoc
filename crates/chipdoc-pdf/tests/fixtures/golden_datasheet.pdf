@@ -1,0 +1,163 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 7 0 R >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 10 0 R >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+7 0 obj
+<< /Length 2192 >>
+stream
+BT /F2 14 Tf 50 740 Td (GOLDEN-MCU Technical Datasheet) Tj ET
+BT /F2 11 Tf 50 705 Td (1.1 GPIO_ICR \(Offset = 0x41C\) [Reset = 0x00000000]) Tj ET
+BT /F2 9 Tf 50 680 Td (Table 1-1. GPIO_ICR Field Descriptions) Tj ET
+0.5 w
+50.0 670.0 m 560.0 670.0 l S
+50.0 650.0 m 560.0 650.0 l S
+50.0 630.0 m 560.0 630.0 l S
+50.0 610.0 m 560.0 610.0 l S
+50.0 670.0 m 50.0 610.0 l S
+105.0 670.0 m 105.0 610.0 l S
+185.0 670.0 m 185.0 610.0 l S
+240.0 670.0 m 240.0 610.0 l S
+305.0 670.0 m 305.0 610.0 l S
+560.0 670.0 m 560.0 610.0 l S
+BT /F2 8 Tf 54.0 656.0 Td (Bit) Tj ET
+BT /F2 8 Tf 109.0 656.0 Td (Field) Tj ET
+BT /F2 8 Tf 189.0 656.0 Td (Type) Tj ET
+BT /F2 8 Tf 244.0 656.0 Td (Reset) Tj ET
+BT /F2 8 Tf 309.0 656.0 Td (Description) Tj ET
+BT /F1 8 Tf 54.0 636.0 Td (31:8) Tj ET
+BT /F1 8 Tf 109.0 636.0 Td (RESERVED) Tj ET
+BT /F1 8 Tf 189.0 636.0 Td (RO) Tj ET
+BT /F1 8 Tf 244.0 636.0 Td (0x0) Tj ET
+BT /F1 8 Tf 309.0 636.0 Td (Reserved bits) Tj ET
+BT /F1 8 Tf 54.0 616.0 Td (7:0) Tj ET
+BT /F1 8 Tf 109.0 616.0 Td (IC) Tj ET
+BT /F1 8 Tf 189.0 616.0 Td (W1C) Tj ET
+BT /F1 8 Tf 244.0 616.0 Td (0x0) Tj ET
+BT /F1 8 Tf 309.0 616.0 Td (Writing 1 clears interrupt flag) Tj ET
+BT /F2 9 Tf 50 570 Td (Table 1-2. Pin Assignment and Alternate Functions) Tj ET
+0.5 w
+50.0 560.0 m 560.0 560.0 l S
+50.0 540.0 m 560.0 540.0 l S
+50.0 520.0 m 560.0 520.0 l S
+50.0 500.0 m 560.0 500.0 l S
+50.0 560.0 m 50.0 500.0 l S
+100.0 560.0 m 100.0 500.0 l S
+175.0 560.0 m 175.0 500.0 l S
+235.0 560.0 m 235.0 500.0 l S
+310.0 560.0 m 310.0 500.0 l S
+560.0 560.0 m 560.0 500.0 l S
+BT /F2 8 Tf 54.0 546.0 Td (Pin) Tj ET
+BT /F2 8 Tf 104.0 546.0 Td (Pin Name) Tj ET
+BT /F2 8 Tf 179.0 546.0 Td (Pin Type) Tj ET
+BT /F2 8 Tf 239.0 546.0 Td (I/O Structure) Tj ET
+BT /F2 8 Tf 314.0 546.0 Td (Alternate functions) Tj ET
+BT /F1 8 Tf 54.0 526.0 Td (17) Tj ET
+BT /F1 8 Tf 104.0 526.0 Td (PA0) Tj ET
+BT /F1 8 Tf 179.0 526.0 Td (I/O) Tj ET
+BT /F1 8 Tf 239.0 526.0 Td (FT) Tj ET
+BT /F1 8 Tf 314.0 526.0 Td (AF1 USART0_RX AF2 I2C1_SCL) Tj ET
+BT /F1 8 Tf 54.0 506.0 Td (18) Tj ET
+BT /F1 8 Tf 104.0 506.0 Td (PA1) Tj ET
+BT /F1 8 Tf 179.0 506.0 Td (I/O) Tj ET
+BT /F1 8 Tf 239.0 506.0 Td (FT) Tj ET
+BT /F1 8 Tf 314.0 506.0 Td (AF1 USART0_TX AF2 I2C1_SDA) Tj ET
+endstream
+endobj
+8 0 obj
+<< /Type /Outlines /First 9 0 R /Last 11 0 R /Count 2 >>
+endobj
+9 0 obj
+<< /Title (1 GPIO Registers and Pin Mux) /Parent 8 0 R /Next 11 0 R /Dest [3 0 R /Fit] >>
+endobj
+10 0 obj
+<< /Length 1898 >>
+stream
+BT /F2 11 Tf 50 740 Td (2 Electrical Characteristics and Errata) Tj ET
+BT /F2 9 Tf 50 705 Td (Table 2-1. Electrical Operating Conditions) Tj ET
+0.5 w
+50.0 695.0 m 560.0 695.0 l S
+50.0 675.0 m 560.0 675.0 l S
+50.0 655.0 m 560.0 655.0 l S
+50.0 635.0 m 560.0 635.0 l S
+50.0 695.0 m 50.0 635.0 l S
+110.0 695.0 m 110.0 635.0 l S
+250.0 695.0 m 250.0 635.0 l S
+340.0 695.0 m 340.0 635.0 l S
+395.0 695.0 m 395.0 635.0 l S
+450.0 695.0 m 450.0 635.0 l S
+505.0 695.0 m 505.0 635.0 l S
+560.0 695.0 m 560.0 635.0 l S
+BT /F2 8 Tf 54.0 681.0 Td (Symbol) Tj ET
+BT /F2 8 Tf 114.0 681.0 Td (Parameter) Tj ET
+BT /F2 8 Tf 254.0 681.0 Td (Conditions) Tj ET
+BT /F2 8 Tf 344.0 681.0 Td (Min) Tj ET
+BT /F2 8 Tf 399.0 681.0 Td (Typ) Tj ET
+BT /F2 8 Tf 454.0 681.0 Td (Max) Tj ET
+BT /F2 8 Tf 509.0 681.0 Td (Unit) Tj ET
+BT /F1 8 Tf 54.0 661.0 Td (VDD) Tj ET
+BT /F1 8 Tf 114.0 661.0 Td (Supply voltage) Tj ET
+BT /F1 8 Tf 254.0 661.0 Td (Normal run) Tj ET
+BT /F1 8 Tf 344.0 661.0 Td (1.8) Tj ET
+BT /F1 8 Tf 399.0 661.0 Td (3.3) Tj ET
+BT /F1 8 Tf 454.0 661.0 Td (3.6) Tj ET
+BT /F1 8 Tf 509.0 661.0 Td (V) Tj ET
+BT /F1 8 Tf 54.0 641.0 Td (IDD) Tj ET
+BT /F1 8 Tf 114.0 641.0 Td (Active current) Tj ET
+BT /F1 8 Tf 254.0 641.0 Td (24 MHz) Tj ET
+BT /F1 8 Tf 344.0 641.0 Td (1.2) Tj ET
+BT /F1 8 Tf 399.0 641.0 Td (1.8) Tj ET
+BT /F1 8 Tf 454.0 641.0 Td (2.4) Tj ET
+BT /F1 8 Tf 509.0 641.0 Td (mA) Tj ET
+BT /F2 9 Tf 50 600 Td (Table 2-2. Silicon Errata) Tj ET
+0.5 w
+50.0 590.0 m 560.0 590.0 l S
+50.0 568.0 m 560.0 568.0 l S
+50.0 546.0 m 560.0 546.0 l S
+50.0 590.0 m 50.0 546.0 l S
+140.0 590.0 m 140.0 546.0 l S
+560.0 590.0 m 560.0 546.0 l S
+BT /F2 8 Tf 54.0 574.0 Td (Module) Tj ET
+BT /F2 8 Tf 144.0 574.0 Td (Register) Tj ET
+BT /F2 8 Tf 564.0 574.0 Td (Description) Tj ET
+BT /F1 8 Tf 54.0 552.0 Td (GPIO) Tj ET
+BT /F1 8 Tf 144.0 552.0 Td (GPIO_ICR) Tj ET
+BT /F1 8 Tf 564.0 552.0 Td (Clear edge flag before re-enabling NVIC line) Tj ET
+endstream
+endobj
+11 0 obj
+<< /Title (2 Electrical and Errata) /Parent 8 0 R /Prev 9 0 R /Dest [4 0 R /Fit] >>
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000009 00000 n 
+0000000074 00000 n 
+0000000137 00000 n 
+0000000273 00000 n 
+0000000410 00000 n 
+0000000480 00000 n 
+0000000555 00000 n 
+0000002798 00000 n 
+0000002870 00000 n 
+0000002975 00000 n 
+0000004925 00000 n 
+trailer
+<< /Size 12 /Root 1 0 R >>
+startxref
+5025
+%%EOF

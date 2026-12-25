@@ -1,0 +1,63 @@
+schema_version = 1
+project_name = "chipdoc"
+primary_stack = "rust"
+formal_plugins = []
+harnesses = ["antigravity", "claude_code", "cursor", "opencode", "codex"]
+
+[repo_shape]
+profile = "oss_standard"
+license = "MIT"
+
+[comment_policy]
+allow_rust_doc_comments = true
+
+[git_policy]
+max_subject_length = 72
+allowed_types = ["feat", "fix", "refactor", "test", "chore", "perf", "policy", "revert"]
+required_body_sections = ["Why", "Verify"]
+optional_body_sections = ["Options-Rejected", "Refs", "Retired-Terms"]
+protected_branches = ["main", "master"]
+forbid_no_verify = true
+forbid_hard_reset = true
+require_ephemeral_decisions_tsv = true
+
+[principles]
+product = [
+  "Ingest CMSIS-SVD XML as primary register truth and PDFium extraction as pin-mux, electrical, errata, and PDF-only silicon layer",
+  "Fail closed on SVD-vs-PDF discrepancies and low register density instead of emitting false 100/100 scores",
+  "Keep all generated stores out-of-tree under OS local app data or .audit/chipdoc/"
+]
+design = [
+  "Strict acyclic 5-crate Rust DAG: chipdoc-contracts -> chipdoc-svd / chipdoc-pdf / chipdoc-store -> chipdoc-cli",
+  "SystemRDL/CMSIS-SVD compatible schemas with deny_unknown_fields, explicit sw_access and on_write, source provenance, pdf_page citations, and errata_refs",
+  "Zero telemetry, zero HTTP/TLS runtime dependencies, full-file BLAKE3 fingerprinting, and atomic writes"
+]
+non_goals = [
+  "In-repo output/*.md bundle dumps by default",
+  "Persisted intermediate PDFium IR dump files",
+  "Sentry, PostHog, OpenTelemetry, or network clients inside the CLI binary"
+]
+
+[threat_model]
+in_scope = [
+  "Malformed or adversarial vendor PDFs and CMSIS-SVD XML inputs",
+  "Partial or corrupted store writes during crashes",
+  "Supply-chain tampering of downloaded PDFium shared libraries",
+  "Path traversal in device identifiers or store paths"
+]
+out_of_scope = [
+  "Multi-tenant hosted service authentication or network listeners (CLI runs locally offline)"
+]
+trust_boundaries = [
+  "PDFium shared libraries are SHA-256 verified before extraction",
+  "All deserialized contracts and CLI JSON inputs reject unknown fields",
+  "All store writes go through same-directory temp files, fsync, and atomic rename"
+]
+
+[budgets]
+max_verify_ms = 5000
+max_ci_seconds = 600
+
+[permissions]
+auto_allow_prefixes = ["crates/", "tests/", "scripts/", "skills/"]
+escalate_paths = ["contracts/", "hooks/", ".github/", "Cargo.toml"]
